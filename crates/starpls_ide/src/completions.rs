@@ -329,19 +329,16 @@ pub(crate) fn completions(
             let has_target = text.contains(':');
             let mut seen_packages = HashSet::<&str>::new();
 
-            for target in db.get_all_workspace_targets().iter() {
-                let remaining = match if is_relative {
-                    target
-                        .strip_prefix("//")
-                        .and_then(|res| res.strip_prefix(&package))
-                        .and_then(|res| res.strip_prefix(prefix))
-                } else {
-                    target.strip_prefix(prefix)
-                } {
-                    Some(remaining) => remaining,
-                    None => continue,
+            let prefix = if is_relative {
+                format!("//{package}{prefix}")
+            } else {
+                prefix.to_owned()
+            };
+            let targets = db.get_all_workspace_targets();
+            for target in targets.range(prefix.clone()..) {
+                let Some(remaining) = target.strip_prefix(&prefix) else {
+                    break;
                 };
-
                 if has_target {
                     items.push(CompletionItem {
                         label: remaining.to_string(),

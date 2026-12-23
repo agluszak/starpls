@@ -65,7 +65,7 @@ pub(crate) struct Database {
     loader: Arc<dyn FileLoader>,
     gcx: Arc<GlobalContext>,
     prelude_file: Option<FileId>,
-    all_workspace_targets: Arc<Vec<String>>,
+    all_workspace_targets: Arc<std::collections::BTreeSet<String>>,
 }
 
 impl Database {
@@ -129,7 +129,10 @@ impl starpls_common::Db for Database {
                 res.file_id,
                 dialect,
                 res.info,
-                res.contents.unwrap_or_default(),
+                match res.contents {
+                    Some(text) => text,
+                    None => self.loader.read_file(res.file_id)?,
+                },
             )),
         }))
     }
@@ -176,7 +179,10 @@ impl starpls_common::Db for Database {
                         api_context: APIContext::Build,
                         is_external: false,
                     }),
-                    contents.take().unwrap_or_default(),
+                    match contents.take() {
+                        Some(text) => text,
+                        None => self.loader.read_file(build_file)?,
+                    },
                 ));
             }
         }
@@ -200,17 +206,14 @@ impl starpls_hir::Db for Database {
             }
         };
         defs.set_builtins(self).to(builtins);
+        defs.set_rules(self).to(rules);
     }
 
     fn get_builtin_defs(&self, dialect: &Dialect) -> BuiltinDefs {
         self.builtin_defs
             .get(dialect)
             .map(|defs| *defs)
-            .unwrap_or(BuiltinDefs::new(
-                self,
-                Builtins::default(),
-                Builtins::default(),
-            ))
+            .unwrap_or_else(|| BuiltinDefs::new(self, Builtins::default(), Builtins::default()))
     }
 
     fn set_bazel_prelude_file(&mut self, file_id: FileId) {
@@ -222,10 +225,10 @@ impl starpls_hir::Db for Database {
     }
 
     fn set_all_workspace_targets(&mut self, targets: Vec<String>) {
-        self.all_workspace_targets = Arc::new(targets)
+        self.all_workspace_targets = Arc::new(targets.into_iter().collect())
     }
 
-    fn get_all_workspace_targets(&self) -> Arc<Vec<String>> {
+    fn get_all_workspace_targets(&self) -> Arc<std::collections::BTreeSet<String>> {
         Arc::clone(&self.all_workspace_targets)
     }
 
@@ -313,6 +316,25 @@ impl Analysis {
 
     pub fn set_bazel_prelude_file(&mut self, file_id: FileId) {
         self.db.set_bazel_prelude_file(file_id);
+    }
+
+    pub fn forget_files(&mut self, files: Vec<FileId>) {
+        if files.is_empty() {
+            return;
+        }
+        salsa::Database::trigger_cancellation(&mut self.db);
+        let _guard = self.db.gcx.cancel();
+        for file in files {
+            self.db.files.remove(&file);
+        }
+    }
+
+    pub fn update_targets(&mut self, remove: &[String], add: &[String]) {
+        let labels = Arc::make_mut(&mut self.db.all_workspace_targets);
+        for label in remove {
+            labels.remove(label);
+        }
+        labels.extend(add.iter().cloned());
     }
 
     pub fn set_all_workspace_targets(&mut self, targets: Vec<String>) {
@@ -435,6 +457,11 @@ pub struct LoadFileResult {
 
 /// A trait for loading a path and listing its exported symbols.
 pub trait FileLoader: Send + Sync + 'static {
+    /// An interned path may outlive its contents after a module change.
+    fn read_file(&self, id: FileId) -> anyhow::Result<String> {
+        anyhow::bail!("missing file {id:?}")
+    }
+
     fn resolve_path(
         &self,
         path: &str,
@@ -529,14 +556,51 @@ fn edit_cancels_concurrent_reader_and_refreshes_diagnostics() {
     let reader = analysis.snapshot();
     assert!(!reader.diagnostics(file).unwrap().is_empty());
     let worker = std::thread::spawn(move || {
-        reader.query::<_, ()>(|db| loop {
-            db.unwind_if_revision_cancelled();
-            std::thread::yield_now();
-        }).is_err()
+        reader
+            .query::<_, ()>(|db| loop {
+                db.unwind_if_revision_cancelled();
+                std::thread::yield_now();
+            })
+            .is_err()
     });
     let mut edit = Change::default();
     edit.update_file(file, "x = 1\n".into());
     analysis.apply_change(edit);
     assert!(worker.join().unwrap());
     assert!(analysis.snapshot().diagnostics(file).unwrap().is_empty());
+}
+
+impl AnalysisSnapshot {
+    /// Resolve uses in an unopened file without adding it to the editor's
+    /// database. Module bindings exclude shadowing parameters and locals.
+    pub fn module_uses(&self, source: &str, name: &str) -> Vec<TextRange> {
+        use starpls_hir::Name;
+        use starpls_hir::Semantics;
+        use starpls_syntax::ast::AstNode;
+        use starpls_syntax::ast::{self};
+        let mut scratch = Analysis::new(self.db.loader.clone(), Default::default());
+        let db = &mut scratch.db;
+        let file = db.create_file(FileId(0), Dialect::Standard, None, source.to_owned());
+        let sema = Semantics::new(db);
+        let scope = sema.scope_for_module(file);
+        let Some((_, binding)) = scope.names().find(|(n, _)| n.as_str() == name) else {
+            return Vec::new();
+        };
+        sema.parse(file)
+            .syntax(db)
+            .descendants()
+            .filter_map(ast::NameRef::cast)
+            .filter_map(|node| {
+                let ident = Name::from_ast_name_ref(node.clone());
+                if ident.as_str() != name {
+                    return None;
+                }
+                let local = sema.scope_for_expr(file, &ast::Expression::Name(node.clone()))?;
+                local
+                    .resolve_name(&ident)
+                    .contains(&binding)
+                    .then(|| node.syntax().text_range())
+            })
+            .collect()
+    }
 }

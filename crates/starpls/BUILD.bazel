@@ -6,7 +6,7 @@ rust_binary(
     name = "starpls",
     srcs = glob(["src/**/*.rs"]),
     compile_data = ["src/builtin/builtin.pb"],
-    version = "0.1.23",
+    version = "0.1.24-dev",
     deps = [
         "//crates/starpls_bazel",
         "//crates/starpls_common",

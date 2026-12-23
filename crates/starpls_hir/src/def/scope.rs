@@ -51,7 +51,10 @@ pub(crate) struct ModuleScopes<'db> {
 }
 
 #[salsa::tracked(returns(copy))]
-pub(crate) fn module_scopes_query<'db>(db: &'db dyn Db, info: ModuleInfo<'db>) -> ModuleScopes<'db> {
+pub(crate) fn module_scopes_query<'db>(
+    db: &'db dyn Db,
+    info: ModuleInfo<'db>,
+) -> ModuleScopes<'db> {
     let scopes = Scopes::new_for_module(db, info);
     ModuleScopes::new(db, scopes)
 }

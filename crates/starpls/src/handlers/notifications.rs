@@ -31,10 +31,10 @@ pub(crate) fn did_change_text_document(
     let mut document_manager = server.document_manager.write();
     let path = convert::path_buf_from_url(&params.text_document.uri)?;
     if let Some(file_id) = document_manager.lookup_by_path_buf(&path) {
-        let contents = document_manager
-            .get(file_id)
-            .map(|document| document.contents.clone())
-            .expect("lookup contents of non-existent file");
+        let Some(document) = document_manager.get(file_id) else {
+            return Ok(());
+        };
+        let contents = document.contents.clone();
         let contents = apply_document_content_changes(contents, params.content_changes);
         document_manager.modify(file_id, contents, Some(params.text_document.version))
     }
@@ -61,8 +61,105 @@ pub(crate) fn did_save_text_document(
             }
             _ => return Ok(()),
         }
-        server.bazel_client.clear_repo_mappings();
-        server.fetched_repos.clear();
+        invalidate_modules(server);
+    }
+    Ok(())
+}
+
+fn invalidate_modules(server: &mut Server) {
+    let external = server.document_manager.read().cached_external_files();
+    server.analysis.forget_files(external);
+    server.bazel_client.clear_repo_mappings();
+    server.fetched_repos.clear();
+    server.pending_repos.clear();
+    server.pending_files.clear();
+    let _ = server.bazel_client.repo_mapping_keys("");
+    server
+        .force_analysis_for_files
+        .extend(server.document_manager.read().open_files());
+}
+
+pub(crate) fn initialized(server: &mut Server) -> anyhow::Result<()> {
+    let watches = server
+        .config
+        .caps
+        .workspace
+        .as_ref()
+        .and_then(|w| w.did_change_watched_files.as_ref());
+    if watches.and_then(|w| w.dynamic_registration) == Some(true) {
+        let pattern = "**/{BUILD,BUILD.bazel,MODULE.bazel,*.MODULE.bazel,*.bzl}";
+        let options = serde_json::json!({"watchers":[{"globPattern":pattern}]});
+        let registration = lsp_types::Registration {
+            id: "starpls-bazel-files".into(),
+            method: "workspace/didChangeWatchedFiles".into(),
+            register_options: Some(options),
+        };
+        server.send_request::<lsp_types::request::RegisterCapability>(
+            lsp_types::RegistrationParams {
+                registrations: vec![registration],
+            },
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn watched_files(
+    server: &mut Server,
+    params: lsp_types::DidChangeWatchedFilesParams,
+) -> anyhow::Result<()> {
+    use crate::document::DocumentSource;
+    use crate::workspace;
+    let mut modules = false;
+    let mut stale = vec![];
+    for change in params.changes {
+        let path = convert::path_buf_from_url(&change.uri)?;
+        let Ok(relative) = path.strip_prefix(&server.workspace.root) else {
+            continue;
+        };
+        if server.workspace.root.as_os_str().is_empty()
+            || relative.ancestors().skip(1).any(|p| {
+                !p.as_os_str().is_empty()
+                    && server.workspace.root.join(p).join("MODULE.bazel").is_file()
+            })
+        {
+            continue;
+        }
+        let docs = server.document_manager.read();
+        if let Some(id) = docs.lookup_by_path_buf(&path) {
+            if docs
+                .get(id)
+                .is_some_and(|d| matches!(d.source, DocumentSource::Editor(_)))
+            {
+                continue;
+            }
+            stale.push(id);
+        }
+        drop(docs);
+        if path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s == "MODULE.bazel" || s.ends_with(".MODULE.bazel"))
+        {
+            modules = true;
+        } else if workspace::is_source(&path) {
+            let workspace = std::sync::Arc::make_mut(&mut server.workspace);
+            if change.typ == lsp_types::FileChangeType::DELETED {
+                workspace.remove(&path, &mut server.analysis);
+            } else if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Some(entry) = workspace::summarize(&workspace.root, &path, &text) {
+                    workspace.update(path, entry, &mut server.analysis);
+                }
+            }
+        }
+    }
+    if !stale.is_empty() {
+        server.analysis.forget_files(stale);
+        server
+            .force_analysis_for_files
+            .extend(server.document_manager.read().open_files());
+    }
+    if modules {
+        invalidate_modules(server);
     }
     Ok(())
 }

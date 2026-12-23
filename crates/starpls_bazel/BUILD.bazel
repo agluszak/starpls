@@ -14,10 +14,12 @@ rust_binary(
 genrule(
     name = "protos",
     srcs = [
+        "data/bazel_flags.proto",
         "data/build.proto",
         "data/builtin.proto",
     ],
     outs = [
+        "bazel_flags.rs",
         "blaze_query.rs",
         "builtin.rs",
     ],
@@ -31,6 +33,7 @@ rust_library(
     compile_data = glob(["data/*.json"]),
     deps = [
         "@crates//anyhow",
+        "@crates//base64",
         "@crates//parking_lot",
         "@crates//prost",
         "@crates//serde",

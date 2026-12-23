@@ -33,7 +33,7 @@ macro_rules! match_notification {
 #[derive(Debug)]
 pub(crate) enum FetchExternalReposProgress {
     Begin(FxHashSet<String>),
-    End(FxHashSet<FileId>, Vec<String>),
+    End(Vec<String>),
 }
 
 #[derive(Debug)]
@@ -50,11 +50,14 @@ pub(crate) enum RefreshAllWorkspaceTargetsProgress {
 
 #[derive(Debug)]
 pub(crate) enum Task {
+    Indexed(crate::workspace::Entries),
+    MappingReady,
     AnalysisRequested(Vec<FileId>),
     /// A new set of diagnostics has been processed and is ready for forwarding.
     DiagnosticsReady(Vec<(FileId, Vec<lsp_types::Diagnostic>)>),
     /// A request has been evaluated and its response is ready.
     ResponseReady(lsp_server::Response),
+    UnresolvedNavigation(lsp_server::Request, lsp_server::Response),
     /// Retry a previously failed request (e.g. due to Salsa cancellation).
     Retry(lsp_server::Request),
     /// Events from fetching external repositories.
@@ -127,7 +130,7 @@ impl Server {
             }
         };
 
-        if !self.pending_repos.is_empty() && !self.is_fetching_repos {
+        if !self.pending_repos.is_empty() && self.fetching_files.is_empty() {
             self.fetch_bazel_external_repos();
         }
 
@@ -184,7 +187,16 @@ impl Server {
         Ok(())
     }
 
-    fn update_diagnostics(&mut self, file_ids: Vec<FileId>) {
+    fn update_diagnostics(&mut self, mut file_ids: Vec<FileId>) {
+        // MappingReady will schedule these again. Avoid transient missing-load
+        // diagnostics while the initial repository mapping is being fetched.
+        if self.bazel_client.mapping_pending("") {
+            let docs = self.document_manager.read();
+            file_ids.retain(|&id| !docs.get(id).is_some_and(|doc| doc.contents.contains('@')));
+        }
+        if file_ids.is_empty() {
+            return;
+        }
         let snapshot = self.snapshot();
         self.task_pool_handle.spawn(move || {
             let mut res = Vec::new();
@@ -192,7 +204,7 @@ impl Server {
             // Query the database for diagnostics for each file and convert them to an LSP-compatible format.
             for file_id in file_ids {
                 let diagnostics = match collect_diagnostics(&snapshot, file_id) {
-                    Some(diagnositcs) => diagnositcs,
+                    Some(diagnostics) => diagnostics,
                     None => continue,
                 };
                 res.push((file_id, diagnostics));
@@ -207,10 +219,51 @@ impl Server {
         self.handle_request(req);
     }
 
+    fn resume_requests(&mut self) {
+        for req in std::mem::take(&mut self.deferred_requests) {
+            self.handle_request(req);
+        }
+    }
+
+    fn waiting_for_fetch(&self, req: &lsp_server::Request) -> bool {
+        if self.pending_files.is_empty() && self.fetching_files.is_empty() {
+            return false;
+        }
+        request_path(req)
+            .and_then(|path| self.document_manager.read().lookup_by_path_buf(&path))
+            .is_some_and(|id| self.pending_files.contains(&id) || self.fetching_files.contains(&id))
+    }
+
     fn handle_request(&mut self, req: lsp_server::Request) {
+        if self.handle_bazelrc(&req) {
+            return;
+        }
+        // A cold mapping must not yield a spurious empty definition. Only
+        // defer requests for files that can depend on the main mapping.
+        let navigation = matches!(
+            req.method.as_str(),
+            "textDocument/definition" | "textDocument/declaration" | "textDocument/hover"
+        );
+        let waiting = navigation
+            && (self.waiting_for_fetch(&req)
+                || (self.bazel_client.mapping_pending("")
+                    && request_path(&req).is_some_and(|path| {
+                        let docs = self.document_manager.read();
+                        path.ends_with("MODULE.bazel")
+                            || docs
+                                .lookup_by_path_buf(&path)
+                                .and_then(|id| docs.get(id))
+                                .is_some_and(|doc| doc.contents.contains('@'))
+                    })));
+        if waiting || (req.method == "textDocument/rename" && !self.workspace.ready) {
+            self.deferred_requests.push(req);
+            return;
+        }
         RequestDispatcher::new(req, self)
             .on::<extensions::ShowSyntaxTree>(requests::show_syntax_tree)
             .on::<extensions::ShowHir>(requests::show_hir)
+            .on::<lsp_types::request::Rename>(crate::actions::rename)
+            .on::<lsp_types::request::CodeActionRequest>(crate::actions::quick_fixes)
             .on::<lsp_types::request::Completion>(requests::completion)
             .on::<lsp_types::request::DocumentSymbolRequest>(requests::document_symbols)
             .on::<lsp_types::request::GotoDefinition>(requests::goto_definition)
@@ -224,6 +277,8 @@ impl Server {
     fn handle_notification(&mut self, not: lsp_server::Notification) -> anyhow::Result<()> {
         match_notification! {
             match not {
+                if lsp_types::notification::Initialized as _params => notifications::initialized(self),
+                if lsp_types::notification::DidChangeWatchedFiles as params => notifications::watched_files(self, params),
                 if lsp_types::notification::DidOpenTextDocument as params => notifications::did_open_text_document(self, params),
                 if lsp_types::notification::DidCloseTextDocument as params => notifications::did_close_text_document(self, params),
                 if lsp_types::notification::DidChangeTextDocument as params => notifications::did_change_text_document(self, params),
@@ -235,6 +290,22 @@ impl Server {
 
     fn handle_task(&mut self, task: Task) {
         match task {
+            Task::Indexed(entries) => {
+                let workspace = std::sync::Arc::make_mut(&mut self.workspace);
+                for (path, entry) in entries {
+                    if !workspace.files.contains_key(&path) {
+                        workspace.update(path, entry, &mut self.analysis);
+                    }
+                }
+                workspace.ready = true;
+                self.resume_requests();
+            }
+            Task::MappingReady => {
+                self.analysis.apply_change(Default::default());
+                self.resume_requests();
+                self.force_analysis_for_files
+                    .extend(self.document_manager.read().open_files());
+            }
             Task::AnalysisRequested(file_ids) => self.analysis_requested_for_files = Some(file_ids),
             Task::DiagnosticsReady(diagnostics) => {
                 for (file_id, diagnostics) in diagnostics {
@@ -244,6 +315,13 @@ impl Server {
             }
             Task::ResponseReady(resp) => {
                 self.respond(resp);
+            }
+            Task::UnresolvedNavigation(req, resp) => {
+                if self.waiting_for_fetch(&req) {
+                    self.deferred_requests.push(req);
+                } else {
+                    self.respond(resp);
+                }
             }
             Task::Retry(req) => self.handle_request(req),
             Task::FetchExternalRepos(progress) => {
@@ -274,9 +352,11 @@ impl Server {
                             ..Default::default()
                         })
                     }
-                    FetchExternalReposProgress::End(files, failed_repos) => {
-                        self.is_fetching_repos = false;
-                        self.force_analysis_for_files.extend(files);
+                    FetchExternalReposProgress::End(failed_repos) => {
+                        self.force_analysis_for_files
+                            .extend(self.fetching_files.drain());
+                        self.analysis.apply_change(Default::default());
+                        self.resume_requests();
 
                         if !failed_repos.is_empty() {
                             self.send_error_message(&format!(
@@ -323,6 +403,9 @@ impl Server {
                         self.is_refreshing_all_workspace_targets = false;
                         if let Some(targets) = targets {
                             self.analysis.set_all_workspace_targets(targets);
+                            for file in self.workspace.files.values() {
+                                self.analysis.update_targets(&[], &file.targets);
+                            }
                         }
 
                         lsp_types::WorkDoneProgress::End(lsp_types::WorkDoneProgressEnd {
@@ -365,6 +448,9 @@ fn collect_diagnostics(
     snapshot: &ServerSnapshot,
     file_id: FileId,
 ) -> Option<Vec<lsp_types::Diagnostic>> {
+    if crate::bazelrc::is_rc(&snapshot.document_manager.read().lookup_by_file_id(file_id)) {
+        return Some(vec![]);
+    }
     let line_index = snapshot.analysis_snapshot.line_index(file_id).ok()??;
 
     // Get the diagnostics for the current path. If the operation was cancelled, simply continue to the next file.
@@ -377,4 +463,14 @@ fn collect_diagnostics(
             .flat_map(|diagnostic| convert::lsp_diagnostic_from_native(diagnostic, line_index))
             .collect::<Vec<_>>(),
     )
+}
+
+fn request_path(req: &lsp_server::Request) -> Option<std::path::PathBuf> {
+    let uri = req
+        .params
+        .pointer("/textDocument/uri")?
+        .as_str()?
+        .parse()
+        .ok()?;
+    convert::path_buf_from_url(&uri).ok()
 }

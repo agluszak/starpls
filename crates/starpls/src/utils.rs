@@ -45,6 +45,8 @@ pub(crate) fn apply_document_content_changes(
     let mut line_index = LineIndex::new(&current_document_contents);
     for change in content_changes {
         let Some(pos_range) = change.range else {
+            current_document_contents = change.text;
+            line_index = LineIndex::new(&current_document_contents);
             continue;
         };
         if let Ok(range) = text_range(&line_index, pos_range) {

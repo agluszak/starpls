@@ -235,11 +235,94 @@ impl<'a> GotoDefinitionHandler<'a> {
         .map(|loc| vec![loc])
     }
 
+    fn module_link(&self, lit: &ast::LiteralExpr, value: &str) -> Option<Vec<LocationLink>> {
+        let db = self.sema.db;
+        let arg = ast::Argument::cast(lit.syntax().parent()?)?;
+        let call = ast::CallExpr::cast(arg.syntax().parent()?.parent()?)?;
+        let args = call.arguments()?;
+        let keyword = |key: &str| {
+            args.arguments().find_map(|arg| {
+                let ast::Argument::Keyword(arg) = arg else {
+                    return None;
+                };
+                if arg.name()?.name()?.text() != key {
+                    return None;
+                }
+                let ast::Expression::Literal(lit) = arg.expr()? else {
+                    return None;
+                };
+                let ast::LiteralKind::String(s) = lit.kind() else {
+                    return None;
+                };
+                s.value()
+            })
+        };
+        let name = match &arg {
+            ast::Argument::Keyword(arg) => Some(arg.name()?.name()?.text().to_string()),
+            _ => None,
+        };
+        let repo = match call.callee()?.syntax().text().to_string().as_str() {
+            "use_extension" | "use_repo_rule"
+                if args.arguments().nth(1)?.syntax() == arg.syntax() =>
+            {
+                let ast::Argument::Simple(first) = args.arguments().next()? else {
+                    return None;
+                };
+                let ast::Expression::Literal(lit) = first.expr()? else {
+                    return None;
+                };
+                let ast::LiteralKind::String(path) = lit.kind() else {
+                    return None;
+                };
+                let file = db
+                    .load_file(&path.value()?, self.file.dialect(db), self.file.id(db))
+                    .ok()??;
+                let (_, def) = self
+                    .sema
+                    .scope_for_module(file)
+                    .exports()
+                    .find(|(n, _)| n.as_str() == value)?;
+                return Some(vec![self.def_to_location_link(def)?]);
+            }
+            "bazel_dep" if matches!(name.as_deref(), Some("name" | "repo_name")) => {
+                keyword("repo_name").map_or_else(|| value.to_owned(), String::from)
+            }
+            "use_repo" => name.unwrap_or_else(|| value.to_owned()),
+            "local_path_override" | "git_override" | "archive_override"
+                if name.as_deref() == Some("module_name") =>
+            {
+                value.to_owned()
+            }
+            _ => return None,
+        };
+        for file in ["MODULE.bazel", "BUILD.bazel", "BUILD", "REPO.bazel"] {
+            if let Some(ResolvedPath::Source { path }) = db
+                .resolve_path(
+                    &format!("@{repo}//:{file}"),
+                    self.file.dialect(db),
+                    self.file.id(db),
+                )
+                .ok()?
+            {
+                return Some(vec![LocationLink::External {
+                    origin_selection_range: Some(self.token.text_range()),
+                    target_path: path,
+                }]);
+            }
+        }
+        None
+    }
+
     fn handle_literal_expr(&self, lit: ast::LiteralExpr) -> Option<Vec<LocationLink>> {
         let value = match lit.kind() {
             ast::LiteralKind::String(s) => s.value()?,
             _ => return None,
         };
+        if self.file.api_context(self.sema.db) == Some(starpls_bazel::APIContext::Module) {
+            if !value.starts_with(['@', ':', '/']) {
+                return self.module_link(&lit, &value);
+            }
+        }
         let resolved_path = self
             .sema
             .db

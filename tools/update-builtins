@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Run upstream's own API exporter in a separate Bazel workspace.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+version=$(cat "$root/.bazelversion")
+sha256=40e6e5b0583979838e67f0122721743417ef434b8ff99052b800972d526e2f86
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+cd "$dir"
+curl --fail --location --retry 3 "https://codeload.github.com/bazelbuild/bazel/tar.gz/refs/tags/$version" -o source.tar.gz
+echo "$sha256  source.tar.gz" | sha256sum --check
+tar -xzf source.tar.gz
+cd "bazel-$version"
+export USE_BAZEL_VERSION="$version"
+pkg=src/main/java/com/google/devtools/build/lib
+bazelisk --output_base="$dir/output" --batch build "//$pkg:builtin.pb"
+install -m 644 "bazel-bin/$pkg/builtin.pb" "$root/crates/starpls/src/builtin/"
+install -m 644 src/main/protobuf/{builtin,bazel_flags}.proto "$root/crates/starpls_bazel/data/"

@@ -37,7 +37,22 @@ impl<'a> RequestDispatcher<'a> {
             let res = panic::catch_unwind(|| f(&snapshot, params));
             let response = match res {
                 Ok(res) => match res {
-                    Ok(res) => lsp_server::Response::new_ok(req.id, res),
+                    Ok(res) => {
+                        let response = lsp_server::Response::new_ok(req.id.clone(), res);
+                        if matches!(
+                            req.method.as_str(),
+                            "textDocument/definition" | "textDocument/declaration"
+                        ) && response
+                            .response_result
+                            .as_ref()
+                            .ok()
+                            .and_then(|v| v.as_array())
+                            .is_some_and(Vec::is_empty)
+                        {
+                            return Task::UnresolvedNavigation(req, response);
+                        }
+                        response
+                    }
                     Err(err) => match err.downcast::<Cancelled>() {
                         Ok(_) => return Task::Retry(req),
                         Err(err) => lsp_server::Response::new_err(

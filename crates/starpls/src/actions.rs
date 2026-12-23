@@ -1,0 +1,516 @@
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::path::Path;
+
+use anyhow::bail;
+use anyhow::Context;
+use line_index::LineIndex;
+use lsp_types::CodeAction;
+use lsp_types::CodeActionKind;
+use lsp_types::CodeActionParams;
+use lsp_types::CodeActionResponse;
+use lsp_types::CompletionItem;
+use lsp_types::RenameParams;
+use lsp_types::TextEdit;
+use lsp_types::Uri;
+use lsp_types::WorkspaceEdit;
+use starpls_bazel::label::RepoKind;
+use starpls_bazel::Label;
+use starpls_syntax::ast::AstNode;
+use starpls_syntax::ast::AstToken;
+use starpls_syntax::ast::{self};
+use starpls_syntax::parse_module;
+use starpls_syntax::SyntaxNode;
+use starpls_syntax::TextRange;
+use starpls_syntax::TextSize;
+
+use crate::convert;
+use crate::document::DocumentSource;
+use crate::server::ServerSnapshot;
+use crate::utils;
+use crate::workspace::binding;
+use crate::workspace::is_build;
+use crate::workspace::target;
+
+fn source(snapshot: &ServerSnapshot, path: &Path) -> anyhow::Result<String> {
+    let docs = snapshot.document_manager.read();
+    if let Some(doc) = docs
+        .lookup_by_path_buf(&path.to_owned())
+        .and_then(|id| docs.get(id))
+    {
+        if matches!(doc.source, DocumentSource::Editor(_)) {
+            return Ok(doc.contents.clone());
+        }
+    }
+    drop(docs);
+    Ok(std::fs::read_to_string(path)?)
+}
+
+fn edit(lines: &LineIndex, range: TextRange, text: String) -> anyhow::Result<TextEdit> {
+    Ok(TextEdit::new(
+        convert::lsp_range_from_text_range(range, lines).context("invalid edit range")?,
+        text,
+    ))
+}
+
+fn absolute(label: &str, package: &str) -> Option<String> {
+    let parsed = Label::parse(label).ok()?;
+    if parsed.kind() != RepoKind::Current {
+        return None;
+    }
+    Some(format!(
+        "{}:{}",
+        if parsed.is_relative() {
+            package.to_owned()
+        } else {
+            format!("//{}", parsed.package())
+        },
+        parsed.target()
+    ))
+}
+
+fn module(load: &ast::LoadStmt, package: &str) -> Option<String> {
+    absolute(
+        &ast::String::cast(load.module()?.name()?)?.value()?,
+        package,
+    )
+}
+
+fn load_edit(
+    root: &SyntaxNode,
+    lines: &LineIndex,
+    package: &str,
+    label: &str,
+    name: &str,
+) -> anyhow::Result<TextEdit> {
+    let mut at = TextSize::default();
+    for node in root.children() {
+        if let Some(load) = ast::LoadStmt::cast(node.clone()) {
+            if module(&load, package).as_deref() == Some(label) {
+                let end = load
+                    .module()
+                    .context("missing module")?
+                    .syntax()
+                    .text_range()
+                    .end();
+                return edit(lines, TextRange::empty(end), format!(", \"{name}\""));
+            }
+        } else if !ast::LiteralExpr::can_cast(node.kind()) {
+            at = node.text_range().start();
+            break;
+        }
+        at = node.text_range().end();
+    }
+    let label = serde_json::to_string(label)?;
+    edit(
+        lines,
+        TextRange::empty(at),
+        format!("load({label}, \"{name}\")\n"),
+    )
+}
+
+fn package(label: &str) -> &str {
+    label.split_once(':').unwrap().0
+}
+
+pub(crate) fn auto_imports(
+    snapshot: &ServerSnapshot,
+    path: &Path,
+    pos: TextSize,
+    items: &mut Vec<CompletionItem>,
+) -> anyhow::Result<()> {
+    let Some(current) = snapshot.workspace.files.get(path) else {
+        return Ok(());
+    };
+    let text = source(snapshot, path)?;
+    let Some(before) = text.get(..usize::from(pos)) else {
+        return Ok(());
+    };
+    let prefix = before
+        .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or_default();
+    if prefix.is_empty() || before[..before.len() - prefix.len()].ends_with('.') {
+        return Ok(());
+    }
+    let root = parse_module(&text, &mut |_| {}).syntax();
+    if pos > root.text_range().end() {
+        return Ok(());
+    }
+    let Some(token) = root.token_at_offset(pos).left_biased() else {
+        return Ok(());
+    };
+    if !token
+        .parent()
+        .is_some_and(|node| ast::NameRef::can_cast(node.kind()))
+    {
+        return Ok(());
+    }
+    let existing: HashSet<_> = items.iter().map(|item| item.label.clone()).collect();
+    let lines = LineIndex::new(&text);
+    for (name, labels) in snapshot.workspace.exports.range(prefix.to_owned()..) {
+        if !name.starts_with(prefix) {
+            break;
+        }
+        if existing.contains(name) {
+            continue;
+        }
+        for label in labels.iter().filter(|label| *label != &current.label) {
+            items.push(CompletionItem {
+                label: name.clone(),
+                detail: Some(format!("load from {label}")),
+                additional_text_edits: Some(vec![load_edit(
+                    &root,
+                    &lines,
+                    package(&current.label),
+                    label,
+                    name,
+                )?]),
+                ..Default::default()
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn quick_fixes(
+    snapshot: &ServerSnapshot,
+    params: CodeActionParams,
+) -> anyhow::Result<Option<CodeActionResponse>> {
+    let uri = params.text_document.uri;
+    let path = convert::path_buf_from_url(&uri)?;
+    let Some(current) = snapshot.workspace.files.get(&path) else {
+        return Ok(None);
+    };
+    let text = source(snapshot, &path)?;
+    let lines = LineIndex::new(&text);
+    let root = parse_module(&text, &mut |_| {}).syntax();
+    let mut fixes = vec![];
+    for diagnostic in params.context.diagnostics {
+        let Some(name) = diagnostic
+            .message
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix("\" is not defined"))
+        else {
+            continue;
+        };
+        if text.get(utils::text_range(&lines, diagnostic.range)?) != Some(name) {
+            continue;
+        }
+        for label in snapshot
+            .workspace
+            .exports
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter(|label| *label != &current.label)
+        {
+            let change = load_edit(&root, &lines, package(&current.label), label, name)?;
+            fixes.push(
+                CodeAction {
+                    title: format!("Load {name} from {label}"),
+                    kind: Some(CodeActionKind::QUICKFIX),
+                    diagnostics: Some(vec![diagnostic.clone()]),
+                    edit: Some(WorkspaceEdit {
+                        changes: Some(HashMap::from([(uri.clone(), vec![change])])),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+    }
+    Ok(Some(fixes))
+}
+
+#[derive(PartialEq, Eq)]
+enum Symbol {
+    Target(String),
+    Export(String, String),
+}
+
+fn literal(s: ast::String) -> Option<(String, TextRange)> {
+    let (value, offset) = s.value_and_offset()?;
+    let start = s.syntax().text_range().start() + TextSize::from(offset);
+    let range = TextRange::at(start, TextSize::of(&*value));
+    (s.text().get(offset as usize..offset as usize + value.len()) == Some(&*value))
+        .then(|| (value.into(), range))
+}
+
+fn symbols(root: &SyntaxNode, file: &str, build: bool) -> Vec<(Symbol, TextRange, bool)> {
+    let pkg = package(file);
+    let mut out = vec![];
+    for node in root.children() {
+        if build {
+            if let Some((name, range)) = target(node.clone()).and_then(literal) {
+                out.push((Symbol::Target(format!("{pkg}:{name}")), range, false));
+            }
+        } else if let Some(name) = binding(node.clone()) {
+            out.push((
+                Symbol::Export(file.into(), name.text().to_string()),
+                name.text_range(),
+                true,
+            ));
+        }
+        let Some(load) = ast::LoadStmt::cast(node) else {
+            continue;
+        };
+        let Some(module) = module(&load, pkg) else {
+            continue;
+        };
+        for item in load.items() {
+            let (token, direct) = match item {
+                ast::LoadItem::Direct(item) => (item.name(), true),
+                ast::LoadItem::Aliased(item) => (item.name(), false),
+            };
+            if let Some((name, range)) = token.and_then(ast::String::cast).and_then(literal) {
+                out.push((Symbol::Export(module.clone(), name), range, direct));
+            }
+        }
+    }
+    for lit in root.descendants().filter_map(ast::LiteralExpr::cast) {
+        let ast::LiteralKind::String(s) = lit.kind() else {
+            continue;
+        };
+        let Some((value, range)) = literal(s) else {
+            continue;
+        };
+        if !(value.starts_with(':') || value.starts_with("//")) {
+            continue;
+        }
+        if let Some(label) = absolute(&value, pkg) {
+            let start = value.find(':').map_or(value.len(), |i| i + 1);
+            out.push((
+                Symbol::Target(label),
+                TextRange::new(range.start() + TextSize::from(start as u32), range.end()),
+                false,
+            ));
+        }
+    }
+    out
+}
+
+pub(crate) fn rename(
+    snapshot: &ServerSnapshot,
+    params: RenameParams,
+) -> anyhow::Result<Option<WorkspaceEdit>> {
+    let workspace = &snapshot.workspace;
+    if !workspace.ready {
+        bail!("Workspace indexing is still in progress");
+    }
+    let path = convert::path_buf_from_url(&params.text_document_position.text_document.uri)?;
+    let Some(info) = workspace.files.get(&path) else {
+        return Ok(None);
+    };
+    let text = source(snapshot, &path)?;
+    let pos = TextSize::try_from(utils::text_offset(
+        &LineIndex::new(&text),
+        params.text_document_position.position,
+    )?)?;
+    let root = parse_module(&text, &mut |_| {}).syntax();
+    let token_text = root
+        .token_at_offset(pos)
+        .find(|token| token.kind() == starpls_syntax::T![ident])
+        .map(|t| t.text().to_owned());
+    let found = symbols(&root, &info.label, is_build(&path))
+        .into_iter()
+        .find(|(symbol, range, direct)| {
+            if range.contains_inclusive(pos) {
+                return true;
+            }
+            if let Symbol::Export(_, name) = symbol {
+                return *direct
+                    && token_text.as_ref() == Some(name)
+                    && snapshot
+                        .analysis_snapshot
+                        .module_uses(&text, name)
+                        .iter()
+                        .any(|r| r.contains_inclusive(pos));
+            }
+            false
+        });
+    let Some((symbol, _, _)) = found else {
+        return Ok(None);
+    };
+    let new = params.new_name;
+    let old = match &symbol {
+        Symbol::Target(label) => {
+            if new.is_empty()
+                || new
+                    .chars()
+                    .any(|c| !c.is_ascii_alphanumeric() && !"._-+".contains(c))
+                || matches!(new.as_str(), "." | "..")
+            {
+                bail!("Invalid Bazel target name");
+            }
+            let new_label = format!("{}:{new}", package(label));
+            if !workspace.files.values().any(|f| f.targets.contains(label)) {
+                bail!("Cannot rename a generated or unknown target");
+            }
+            if workspace
+                .files
+                .values()
+                .any(|f| f.targets.contains(&new_label))
+            {
+                bail!("Target already exists");
+            }
+            label.split_once(':').unwrap().1
+        }
+        Symbol::Export(file, name) => {
+            if !workspace.files.values().any(|f| &f.label == file) {
+                bail!("Definition is outside the workspace");
+            }
+            if new.starts_with('_') && !name.starts_with('_') {
+                bail!("Loaded symbols must stay public");
+            }
+            if !new.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                || !new.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                || !parse_module(&format!("{new} = 1\n"), &mut |_| {})
+                    .syntax()
+                    .children()
+                    .any(|n| binding(n).is_some())
+            {
+                bail!("Invalid Starlark identifier");
+            }
+            name.as_str()
+        }
+    };
+    let mut changes: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
+    for (path, info) in &workspace.files {
+        let text = source(snapshot, path)?;
+        if !text.contains(old) {
+            continue;
+        }
+        let root = parse_module(&text, &mut |_| {}).syntax();
+        let lines = LineIndex::new(&text);
+        let mut ranges = HashSet::new();
+        for (candidate, range, direct) in symbols(&root, &info.label, is_build(path)) {
+            if candidate != symbol {
+                continue;
+            }
+            ranges.insert(range);
+            if direct {
+                if root.descendants().any(|n| {
+                    (ast::Name::can_cast(n.kind()) || ast::NameRef::can_cast(n.kind()))
+                        && n.text() == new.as_str()
+                }) {
+                    bail!("Rename could shadow {new} in {}", path.display());
+                }
+                ranges.extend(snapshot.analysis_snapshot.module_uses(&text, old));
+            }
+        }
+        if !ranges.is_empty() {
+            let mut ranges: Vec<_> = ranges.into_iter().collect();
+            ranges.sort_by_key(|r| r.start());
+            let edits = ranges
+                .into_iter()
+                .map(|range| {
+                    edit(
+                        &lines,
+                        range,
+                        if range.is_empty() {
+                            format!(":{new}")
+                        } else {
+                            new.clone()
+                        },
+                    )
+                })
+                .collect::<anyhow::Result<_>>()?;
+            changes.insert(convert::uri_from_path(path)?, edits);
+        }
+    }
+    Ok(Some(WorkspaceEdit {
+        changes: Some(changes),
+        ..Default::default()
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+    use starpls_bazel::client::BazelCLI;
+    use starpls_ide::Analysis;
+
+    use super::*;
+    use crate::document::DefaultFileLoader;
+    use crate::document::DocumentManager;
+    use crate::document::PathInterner;
+    use crate::workspace::summarize;
+    use crate::workspace::Workspace;
+
+    fn fixture() -> ServerSnapshot {
+        let root = std::env::current_dir().unwrap();
+        let interner = Arc::new(PathInterner::default());
+        let mut docs = DocumentManager::new(interner.clone(), root.clone());
+        let loader = DefaultFileLoader::new(
+            Arc::new(BazelCLI::default()),
+            interner,
+            root.clone(),
+            root.join("external"),
+            crossbeam_channel::unbounded().0,
+        );
+        let mut analysis = Analysis::new(Arc::new(loader), Default::default());
+        let mut workspace = Workspace::new(root.clone());
+        for (file,text) in [
+            ("defs.bzl","def answer():\n    return 42\n"),
+            ("alias.bzl","load(\":defs.bzl\", a = \"answer\")\nx = a()\n"),
+            ("import.bzl","load(\"//:defs.bzl\", \"answer\")\nx = answer()\ndef f(answer):\n    return answer\n"),
+            ("BUILD.bazel","filegroup(name=\"alpha\")\nfilegroup(name=\"beta\", srcs=[\":alpha\"])\n"),
+            ("sub/BUILD","filegroup(name=\"dep\", srcs=[\"//:alpha\"])\n"),
+            ("missing.bzl","load(\":defs.bzl\", \"other\")\nx = answer()\n")
+        ]{
+            let path=root.join(file);
+            let summary=summarize(&root,&path,text).unwrap();
+            workspace.update(path.clone(),summary,&mut analysis);
+            docs.open(path,1,text.to_owned());
+        }
+        workspace.ready = true;
+        ServerSnapshot {
+            workspace: Arc::new(workspace),
+            config: Default::default(),
+            analysis_snapshot: analysis.snapshot(),
+            document_manager: Arc::new(parking_lot::RwLock::new(docs)),
+        }
+    }
+
+    #[test]
+    fn rename_preserves_shadowed_names_and_aliases() {
+        let snapshot = fixture();
+        let uri = |path: &str| convert::uri_from_path(snapshot.workspace.root.join(path)).unwrap();
+        let changes = |file: &str, line: u32, col: u32, new: &str| {
+            rename(&snapshot,serde_json::from_value(json!({
+            "textDocument":{"uri":uri(file)}, "position":{"line":line,"character":col}, "newName":new
+        })).unwrap()).map(|r|r.unwrap().changes.unwrap())
+        };
+        let edits = changes("import.bzl", 1, 5, "result").unwrap();
+        assert_eq!(edits[&uri("defs.bzl")].len(), 1);
+        assert_eq!(edits[&uri("alias.bzl")].len(), 1);
+        assert_eq!(edits[&uri("import.bzl")].len(), 2);
+        assert!(!edits.contains_key(&uri("missing.bzl")));
+        let edits = changes("BUILD.bazel", 0, 17, "omega").unwrap();
+        assert_eq!(edits[&uri("BUILD.bazel")].len(), 2);
+        assert_eq!(edits[&uri("sub/BUILD")].len(), 1);
+        assert!(changes("BUILD.bazel", 0, 17, "beta").is_err());
+    }
+
+    #[test]
+    fn auto_import_extends_an_existing_relative_load() {
+        let snapshot = fixture();
+        let mut items = Vec::new();
+        let path = snapshot.workspace.root.join("missing.bzl");
+        let text = source(&snapshot, &path).unwrap();
+        auto_imports(
+            &snapshot,
+            &path,
+            TextSize::from(text.find("answer").unwrap() as u32 + 3),
+            &mut items,
+        )
+        .unwrap();
+        let edit = &items[0].additional_text_edits.as_ref().unwrap()[0];
+        assert_eq!(edit.new_text, ", \"answer\"");
+        assert_eq!(edit.range.start, lsp_types::Position::new(0, 16));
+    }
+}

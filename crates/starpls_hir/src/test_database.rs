@@ -1,4 +1,3 @@
-use salsa::Setter;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -6,6 +5,7 @@ use std::sync::Arc;
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use rustc_hash::FxHashMap;
+use salsa::Setter;
 use starpls_bazel::APIContext;
 use starpls_bazel::Builtins;
 use starpls_common::File;
@@ -25,15 +25,14 @@ use crate::Dialect;
 use crate::GlobalContext;
 use crate::InferenceOptions;
 
-#[derive(Default)]
-#[derive(Clone)]
+#[derive(Default, Clone)]
 #[salsa::db]
 pub(crate) struct TestDatabase {
     builtin_defs: Arc<DashMap<Dialect, BuiltinDefs>>,
     storage: salsa::Storage<Self>,
     files: Arc<DashMap<FileId, File>>,
     prelude_file: Option<FileId>,
-    all_workspace_targets: Arc<Vec<String>>,
+    all_workspace_targets: Arc<std::collections::BTreeSet<String>>,
     pub(crate) gcx: Arc<GlobalContext>,
 }
 
@@ -112,17 +111,14 @@ impl crate::Db for TestDatabase {
             }
         };
         defs.set_builtins(self).to(builtins);
+        defs.set_rules(self).to(rules);
     }
 
     fn get_builtin_defs(&self, dialect: &Dialect) -> BuiltinDefs {
         self.builtin_defs
             .get(dialect)
             .map(|defs| *defs)
-            .unwrap_or(BuiltinDefs::new(
-                self,
-                Builtins::default(),
-                Builtins::default(),
-            ))
+            .unwrap_or_else(|| BuiltinDefs::new(self, Builtins::default(), Builtins::default()))
     }
 
     fn set_bazel_prelude_file(&mut self, file_id: FileId) {
@@ -138,10 +134,10 @@ impl crate::Db for TestDatabase {
     }
 
     fn set_all_workspace_targets(&mut self, targets: Vec<String>) {
-        self.all_workspace_targets = Arc::new(targets)
+        self.all_workspace_targets = Arc::new(targets.into_iter().collect())
     }
 
-    fn get_all_workspace_targets(&self) -> Arc<Vec<String>> {
+    fn get_all_workspace_targets(&self) -> Arc<std::collections::BTreeSet<String>> {
         Arc::clone(&self.all_workspace_targets)
     }
 }

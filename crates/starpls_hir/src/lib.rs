@@ -88,14 +88,16 @@ pub trait Db: starpls_common::Db {
     fn set_bazel_prelude_file(&mut self, file_id: FileId);
     fn get_bazel_prelude_file(&self) -> Option<FileId>;
     fn set_all_workspace_targets(&mut self, targets: Vec<String>);
-    fn get_all_workspace_targets(&self) -> Arc<Vec<String>>;
+    fn get_all_workspace_targets(&self) -> Arc<std::collections::BTreeSet<String>>;
 }
 
 /// Return the diagnostics accumulated by Salsa queries on the given file.
 /// This does not include diagnostics from type inference, which are reported
 /// by [`typeck::TyContext`] instead.
 pub fn diagnostics_for_file(db: &dyn Db, file: File) -> impl Iterator<Item = Diagnostic> {
-    module_scopes::accumulated::<Diagnostics>(db, file).into_iter().map(|d| d.0.clone())
+    module_scopes::accumulated::<Diagnostics>(db, file)
+        .into_iter()
+        .map(|d| d.0.clone())
 }
 
 pub struct Semantics<'a> {

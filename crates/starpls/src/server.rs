@@ -42,6 +42,9 @@ use crate::task_pool::TaskPool;
 use crate::task_pool::TaskPoolHandle;
 
 pub(crate) struct Server {
+    pub(crate) workspace: Arc<crate::workspace::Workspace>,
+    pub(crate) deferred_requests: Vec<lsp_server::Request>,
+    pub(crate) flags: Arc<crate::bazelrc::Flags>,
     pub(crate) config: Arc<ServerConfig>,
     pub(crate) connection: Connection,
     pub(crate) req_queue: ReqQueue<(), ()>,
@@ -56,11 +59,12 @@ pub(crate) struct Server {
     pub(crate) pending_files: FxHashSet<FileId>,
     pub(crate) force_analysis_for_files: FxHashSet<FileId>,
     pub(crate) fetched_repos: FxHashSet<String>,
-    pub(crate) is_fetching_repos: bool,
+    pub(crate) fetching_files: FxHashSet<FileId>,
     pub(crate) is_refreshing_all_workspace_targets: bool,
 }
 
 pub(crate) struct ServerSnapshot {
+    pub(crate) workspace: Arc<crate::workspace::Workspace>,
     pub(crate) config: Arc<ServerConfig>,
     pub(crate) analysis_snapshot: AnalysisSnapshot,
     pub(crate) document_manager: Arc<RwLock<DocumentManager>>,
@@ -73,13 +77,17 @@ impl Server {
         let task_pool = TaskPool::with_num_threads(task_pool_sender.clone(), 4)?;
         let task_pool_handle = TaskPoolHandle::new(task_pool_receiver, task_pool);
 
+        let updates = task_pool_sender.clone();
         let bazel_client = Arc::new(
             config
                 .args
                 .bazel_path
                 .as_ref()
                 .map(BazelCLI::new)
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                .background(move || {
+                    let _ = updates.send(Task::MappingReady);
+                }),
         );
         // Determine Bazel configuration.
         let mut bazel_init_error = None;
@@ -92,23 +100,9 @@ impl Server {
             }
         };
 
-        // Query for all targets in the current workspace, to use for label completion.
-        let targets = if config.args.enable_label_completions && bazel_init_error.is_none() {
-            debug!("querying for all targets in the current workspace");
-            match bazel_client.query_all_workspace_targets() {
-                Ok(targets) => {
-                    debug!("successfully queried for all targets");
-                    targets
-                }
-                Err(err) => {
-                    error!("failed to query all workspace targets: {}", err);
-                    bazel_init_error = Some(err.to_string());
-                    Default::default()
-                }
-            }
-        } else {
-            Default::default()
-        };
+        if bazel_init_error.is_none() {
+            let _ = bazel_client.repo_mapping_keys("");
+        }
 
         let path_interner = Arc::new(PathInterner::default());
         let loader = DefaultFileLoader::new(
@@ -127,7 +121,6 @@ impl Server {
             },
         );
 
-        analysis.set_all_workspace_targets(targets);
         analysis.set_builtin_defs(load_bazel_builtins(), bazel_cx.rules);
 
         // Check for a prelude file. We skip verifying that `//tools/build_tools` is actually a package (i.e.
@@ -150,7 +143,12 @@ impl Server {
         }
 
         let analysis_debounce_interval = config.args.analysis_debounce_interval;
-        let server = Server {
+        let mut server = Server {
+            deferred_requests: Vec::new(),
+            flags: Default::default(),
+            workspace: Arc::new(crate::workspace::Workspace::new(
+                bazel_cx.info.workspace.clone(),
+            )),
             config: Arc::new(config),
             connection,
             req_queue: Default::default(),
@@ -171,7 +169,7 @@ impl Server {
             pending_files: Default::default(),
             force_analysis_for_files: Default::default(),
             fetched_repos: Default::default(),
-            is_fetching_repos: false,
+            fetching_files: Default::default(),
             is_refreshing_all_workspace_targets: false,
         };
 
@@ -185,11 +183,21 @@ impl Server {
             ));
         }
 
+        if !server.workspace.root.as_os_str().is_empty() {
+            let root = server.workspace.root.clone();
+            server
+                .task_pool_handle
+                .spawn(move || Task::Indexed(crate::workspace::scan(&root)));
+            server.refresh_all_workspace_targets();
+        } else {
+            Arc::make_mut(&mut server.workspace).ready = true;
+        }
         Ok(server)
     }
 
     pub(crate) fn snapshot(&self) -> ServerSnapshot {
         ServerSnapshot {
+            workspace: self.workspace.clone(),
             config: self.config.clone(),
             analysis_snapshot: self.analysis.snapshot(),
             document_manager: Arc::clone(&self.document_manager),
@@ -213,6 +221,15 @@ impl Server {
                 Some(document) => document,
                 None => continue,
             };
+            let path = document_manager.lookup_by_file_id(file_id);
+            if crate::bazelrc::is_rc(&path) {
+                continue;
+            }
+            if let Some(summary) =
+                crate::workspace::summarize(&self.workspace.root, &path, &document.contents)
+            {
+                Arc::make_mut(&mut self.workspace).update(path, summary, &mut self.analysis);
+            }
             match change_kind {
                 DocumentChangeKind::Create => {
                     if matches!(
@@ -284,10 +301,9 @@ impl Server {
 
     pub(crate) fn fetch_bazel_external_repos(&mut self) {
         let repos = mem::take(&mut self.pending_repos);
-        let files = mem::take(&mut self.pending_files);
+        self.fetching_files = mem::take(&mut self.pending_files);
         let bazel_client = self.bazel_client.clone();
 
-        self.is_fetching_repos = true;
         self.fetched_repos.extend(repos.clone());
         self.task_pool_handle.spawn_with_sender(move |sender| {
             sender
@@ -311,7 +327,6 @@ impl Server {
 
             sender
                 .send(Task::FetchExternalRepos(FetchExternalReposProgress::End(
-                    files,
                     failed_repos,
                 )))
                 .unwrap();

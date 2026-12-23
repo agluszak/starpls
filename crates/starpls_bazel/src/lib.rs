@@ -17,6 +17,8 @@ pub mod label;
 pub mod build;
 #[path = "../builtin.rs"]
 pub mod builtin;
+#[path = "../bazel_flags.rs"]
+pub mod flags;
 
 pub const BUILTINS_TYPES_DENY_LIST: &[&str] = &[
     "Attribute",

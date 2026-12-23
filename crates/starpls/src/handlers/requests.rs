@@ -136,78 +136,77 @@ pub(crate) fn completion(
         params.text_document_position.position,
     )?);
 
-    Ok(Some(
-        snapshot
-            .analysis_snapshot
-            .completions(
-                FilePosition { file_id, pos },
-                params.context.and_then(|cx| cx.trigger_character),
-            )?
-            .unwrap_or_else(Vec::new)
-            .into_iter()
-            .flat_map(|item| {
-                let sort_text = Some(item.sort_text());
-                let (insert_text, text_edit) = match item.mode {
-                    Some(mode) => match mode {
-                        InsertText(text) => (Some(text), None),
-                        TextEdit(edit) => (
-                            None,
-                            Some(match edit {
-                                Edit::TextEdit(edit) => {
-                                    lsp_types::CompletionTextEdit::Edit(lsp_types::TextEdit {
-                                        range: convert::lsp_range_from_text_range(
-                                            edit.range, line_index,
-                                        )?,
+    let mut items = snapshot
+        .analysis_snapshot
+        .completions(
+            FilePosition { file_id, pos },
+            params.context.and_then(|cx| cx.trigger_character),
+        )?
+        .unwrap_or_else(Vec::new)
+        .into_iter()
+        .flat_map(|item| {
+            let sort_text = Some(item.sort_text());
+            let (insert_text, text_edit) = match item.mode {
+                Some(mode) => match mode {
+                    InsertText(text) => (Some(text), None),
+                    TextEdit(edit) => (
+                        None,
+                        Some(match edit {
+                            Edit::TextEdit(edit) => {
+                                lsp_types::CompletionTextEdit::Edit(lsp_types::TextEdit {
+                                    range: convert::lsp_range_from_text_range(
+                                        edit.range, line_index,
+                                    )?,
+                                    new_text: edit.new_text,
+                                })
+                            }
+                            Edit::InsertReplaceEdit(edit)
+                                if snapshot.config.has_insert_replace_support() =>
+                            {
+                                lsp_types::CompletionTextEdit::InsertAndReplace(
+                                    lsp_types::InsertReplaceEdit {
                                         new_text: edit.new_text,
-                                    })
-                                }
-                                Edit::InsertReplaceEdit(edit)
-                                    if snapshot.config.has_insert_replace_support() =>
-                                {
-                                    lsp_types::CompletionTextEdit::InsertAndReplace(
-                                        lsp_types::InsertReplaceEdit {
-                                            new_text: edit.new_text,
-                                            insert: convert::lsp_range_from_text_range(
-                                                edit.insert,
-                                                line_index,
-                                            )?,
-                                            replace: convert::lsp_range_from_text_range(
-                                                edit.replace,
-                                                line_index,
-                                            )?,
-                                        },
-                                    )
-                                }
-                                _ => return None,
-                            }),
-                        ),
-                    },
-                    None => (None, None),
-                };
+                                        insert: convert::lsp_range_from_text_range(
+                                            edit.insert,
+                                            line_index,
+                                        )?,
+                                        replace: convert::lsp_range_from_text_range(
+                                            edit.replace,
+                                            line_index,
+                                        )?,
+                                    },
+                                )
+                            }
+                            _ => return None,
+                        }),
+                    ),
+                },
+                None => (None, None),
+            };
 
-                Some(lsp_types::CompletionItem {
-                    label: item.label,
-                    kind: Some(match item.kind {
-                        CompletionItemKind::Function => lsp_types::CompletionItemKind::FUNCTION,
-                        CompletionItemKind::Field => lsp_types::CompletionItemKind::FIELD,
-                        CompletionItemKind::Variable => lsp_types::CompletionItemKind::VARIABLE,
-                        CompletionItemKind::Class => lsp_types::CompletionItemKind::CLASS,
-                        CompletionItemKind::Module => lsp_types::CompletionItemKind::MODULE,
-                        CompletionItemKind::Keyword => lsp_types::CompletionItemKind::KEYWORD,
-                        CompletionItemKind::File => lsp_types::CompletionItemKind::FILE,
-                        CompletionItemKind::Folder => lsp_types::CompletionItemKind::FOLDER,
-                        CompletionItemKind::Constant => lsp_types::CompletionItemKind::CONSTANT,
-                    }),
-                    sort_text,
-                    insert_text,
-                    text_edit,
-                    filter_text: item.filter_text,
-                    ..Default::default()
-                })
+            Some(lsp_types::CompletionItem {
+                label: item.label,
+                kind: Some(match item.kind {
+                    CompletionItemKind::Function => lsp_types::CompletionItemKind::FUNCTION,
+                    CompletionItemKind::Field => lsp_types::CompletionItemKind::FIELD,
+                    CompletionItemKind::Variable => lsp_types::CompletionItemKind::VARIABLE,
+                    CompletionItemKind::Class => lsp_types::CompletionItemKind::CLASS,
+                    CompletionItemKind::Module => lsp_types::CompletionItemKind::MODULE,
+                    CompletionItemKind::Keyword => lsp_types::CompletionItemKind::KEYWORD,
+                    CompletionItemKind::File => lsp_types::CompletionItemKind::FILE,
+                    CompletionItemKind::Folder => lsp_types::CompletionItemKind::FOLDER,
+                    CompletionItemKind::Constant => lsp_types::CompletionItemKind::CONSTANT,
+                }),
+                sort_text,
+                insert_text,
+                text_edit,
+                filter_text: item.filter_text,
+                ..Default::default()
             })
-            .collect::<Vec<_>>()
-            .into(),
-    ))
+        })
+        .collect::<Vec<_>>();
+    crate::actions::auto_imports(snapshot, &path, pos, &mut items)?;
+    Ok(Some(items.into()))
 }
 
 pub(crate) fn hover(

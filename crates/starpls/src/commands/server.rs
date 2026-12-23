@@ -16,7 +16,7 @@ use crate::get_version;
 use crate::make_trigger_characters;
 
 const DEFAULT_DEBOUNCE_MS: u64 = 250;
-const COMPLETION_TRIGGER_CHARACTERS: &[char] = &['.', '"', '\'', '/', ':', '@'];
+const COMPLETION_TRIGGER_CHARACTERS: &[char] = &['.', '"', '\'', '/', ':', '@', '-'];
 const SIGNATURE_HELP_TRIGGER_CHARACTERS: &[char] = &['(', ',', ')'];
 
 #[derive(Args)]
@@ -25,7 +25,7 @@ pub(crate) struct ServerCommand {
     #[clap(long = "bazel_path")]
     pub(crate) bazel_path: Option<String>,
 
-    /// Enable completions for labels for targets in the current workspace.
+    /// Supplement literal BUILD targets with a background Bazel query for generated targets.
     #[clap(
         long = "experimental_enable_label_completions",
         default_value_t = false
@@ -72,6 +72,8 @@ impl ServerCommand {
                 trigger_characters: Some(make_trigger_characters(COMPLETION_TRIGGER_CHARACTERS)),
                 ..Default::default()
             }),
+            code_action_provider: Some(lsp_types::CodeActionProviderCapability::Simple(true)),
+            rename_provider: Some(OneOf::Left(true)),
             declaration_provider: Some(DeclarationCapability::Simple(true)),
             definition_provider: Some(OneOf::Left(true)),
             document_symbol_provider: Some(OneOf::Left(true)),
@@ -83,8 +85,13 @@ impl ServerCommand {
                 )),
                 ..Default::default()
             }),
-            text_document_sync: Some(TextDocumentSyncCapability::Kind(
-                TextDocumentSyncKind::INCREMENTAL,
+            text_document_sync: Some(TextDocumentSyncCapability::Options(
+                lsp_types::TextDocumentSyncOptions {
+                    open_close: Some(true),
+                    change: Some(TextDocumentSyncKind::INCREMENTAL),
+                    save: Some(lsp_types::TextDocumentSyncSaveOptions::Supported(true)),
+                    ..Default::default()
+                },
             )),
             ..Default::default()
         })?;

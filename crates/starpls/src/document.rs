@@ -131,6 +131,13 @@ impl DocumentManager {
             self.has_closed_or_opened_documents = true;
             if let Some(document) = self.documents.get_mut(&file_id) {
                 document.source = DocumentSource::Disk;
+                if let Ok(contents) = fs::read_to_string(path) {
+                    if document.contents != contents {
+                        document.contents = contents;
+                        self.changed_file_ids
+                            .push((file_id, DocumentChangeKind::Update));
+                    }
+                }
             };
         }
     }
@@ -142,6 +149,28 @@ impl DocumentManager {
             self.changed_file_ids
                 .push((file_id, DocumentChangeKind::Update));
         };
+    }
+
+    pub(crate) fn cached_external_files(&self) -> Vec<FileId> {
+        self.path_interner
+            .map
+            .read()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, path)| {
+                let id = FileId(i as u32);
+                let open = self
+                    .get(id)
+                    .is_some_and(|doc| matches!(doc.source, DocumentSource::Editor(_)));
+                (!open && !path.starts_with(&self.workspace)).then_some(id)
+            })
+            .collect()
+    }
+
+    pub(crate) fn open_files(&self) -> impl Iterator<Item = FileId> + '_ {
+        self.documents
+            .iter()
+            .filter_map(|(&id, doc)| matches!(doc.source, DocumentSource::Editor(_)).then_some(id))
     }
 
     pub(crate) fn take_changes(&mut self) -> (bool, Vec<(FileId, DocumentChangeKind)>) {
@@ -356,6 +385,10 @@ impl DefaultFileLoader {
 }
 
 impl FileLoader for DefaultFileLoader {
+    fn read_file(&self, id: FileId) -> anyhow::Result<String> {
+        Ok(fs::read_to_string(self.interner.lookup_by_file_id(id))?)
+    }
+
     fn resolve_path(
         &self,
         path: &str,
@@ -373,6 +406,17 @@ impl FileLoader for DefaultFileLoader {
         };
 
         let resolved_label = try_opt!(self.resolve_label(&label, from)?);
+        if let Some(repo) = &resolved_label.canonical_repo {
+            if !self.repo_root(repo).exists() {
+                let _ = self.fetch_repo_sender.send(Task::FetchExternalRepoRequest(
+                    FetchExternalRepoRequest {
+                        file_id: from,
+                        repo: repo.clone(),
+                    },
+                ));
+                return Ok(None);
+            }
+        }
         let res = if fs::metadata(&resolved_label.resolved_path)
             .ok()
             .map(|metadata| metadata.is_file())
@@ -386,16 +430,14 @@ impl FileLoader for DefaultFileLoader {
                 return Ok(None);
             }
 
-            let parent = try_opt!(resolved_label.resolved_path.parent());
-            let build_file = try_opt!(fs::read_dir(parent)
+            let mut parent = resolved_label.resolved_path.as_path();
+            for _ in Path::new(label.target()).components() {
+                parent = try_opt!(parent.parent());
+            }
+            let path = try_opt!(["BUILD.bazel", "BUILD"]
                 .into_iter()
-                .flat_map(|entries| entries.into_iter())
-                .find_map(|entry| match entry.ok()?.file_name().to_str()? {
-                    file_name @ ("BUILD" | "BUILD.bazel") => Some(file_name.to_string()),
-                    _ => None,
-                }));
-            let path = parent.join(build_file);
-
+                .map(|name| parent.join(name))
+                .find(|p| p.is_file()));
             // If we've already interned this file, then simply return the file id.
             let (build_file, contents) =
                 self.maybe_intern_file(path, from, resolved_label.canonical_repo)?;

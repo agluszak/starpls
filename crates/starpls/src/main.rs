@@ -3,7 +3,9 @@ use clap::Subcommand;
 use commands::check::CheckCommand;
 use commands::server::ServerCommand;
 
+mod actions;
 mod bazel;
+mod bazelrc;
 mod commands;
 mod config;
 mod convert;
@@ -17,6 +19,7 @@ mod handlers;
 mod server;
 mod task_pool;
 mod utils;
+mod workspace;
 
 #[derive(Parser)]
 struct Cli {
