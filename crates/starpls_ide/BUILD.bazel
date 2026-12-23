@@ -5,7 +5,6 @@ package(default_visibility = ["//visibility:public"])
 rust_library(
     name = "starpls_ide",
     srcs = glob(["src/**/*.rs"]),
-    aliases = {"@crates//salsa": "salsa"},
     deps = [
         "//crates/starpls_bazel",
         "//crates/starpls_common",
@@ -23,7 +22,6 @@ rust_library(
 
 rust_test(
     name = "starpls_ide_test",
-    aliases = {"@crates//salsa": "salsa"},
     crate = ":starpls_ide",
     deps = ["@crates//expect-test"],
 )

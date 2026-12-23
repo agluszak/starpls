@@ -361,10 +361,13 @@ impl Param {
     }
 }
 
-#[salsa::tracked]
+// SAFETY: These database-local handles are stored in the type cache across
+// revisions. Their interned data is owned and never evicted.
+#[salsa::interned(unsafe(no_lifetime), revisions = usize::MAX, debug)]
 pub struct LoadStmt {
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) module: Box<str>,
+    #[returns(clone)]
     pub(crate) ptr: SyntaxNodePtr,
 }
 
@@ -466,21 +469,30 @@ impl fmt::Display for Name {
     }
 }
 
-#[salsa::interned]
+// SAFETY: These database-local handles are stored in the type cache across
+// revisions. Their interned data is owned and never evicted.
+#[salsa::interned(unsafe(no_lifetime), revisions = usize::MAX, debug)]
 pub(crate) struct InternedString {
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) value: Box<str>,
 }
 
 /// Used for both function definitions and lambda expressions.
-#[salsa::tracked]
+// SAFETY: These database-local handles are stored in the type cache across
+// revisions. Their interned data is owned and never evicted.
+#[salsa::interned(unsafe(no_lifetime), revisions = usize::MAX, debug)]
 pub(crate) struct Function {
+    #[returns(clone)]
     pub(crate) file: File,
+    #[returns(clone)]
     pub(crate) name: Name,
+    #[returns(clone)]
     pub(crate) ret_type_ref: Option<TypeRef>,
+    #[returns(clone)]
     pub(crate) doc: Option<Box<str>>,
+    #[returns(clone)]
     ptr: SyntaxNodePtr,
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) params: Box<[ParamId]>,
 }
 

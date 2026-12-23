@@ -247,7 +247,7 @@ impl<'a> CodeFlowLoweringContext<'a> {
 
     fn lower_assignment_target(&mut self, expr: ExprId, source: ExprId) {
         match &self.module[expr] {
-            Expr::Name { ref name } => {
+            Expr::Name { name } => {
                 self.curr_node = self.new_flow_node(FlowNode::Assign {
                     expr,
                     name: name.clone(),
@@ -339,15 +339,17 @@ pub(crate) fn lower_to_code_flow_graph(module: &Module, scopes: &Scopes) -> Code
     cx.result
 }
 
-#[salsa::tracked]
-pub(crate) struct CodeFlowGraphResult {
-    #[return_ref]
+#[salsa::tracked(debug)]
+pub(crate) struct CodeFlowGraphResult<'db> {
+    #[returns(ref)]
+    #[tracked]
+    #[no_eq]
     pub(crate) cfg: CodeFlowGraph,
 }
 
 #[allow(unused)]
-#[salsa::tracked]
-pub(crate) fn code_flow_graph(db: &dyn Db, file: File) -> CodeFlowGraphResult {
+#[salsa::tracked(returns(copy))]
+pub(crate) fn code_flow_graph(db: &dyn Db, file: File) -> CodeFlowGraphResult<'_> {
     let info = lower(db, file);
     let scopes = module_scopes(db, file);
     let cfg = lower_to_code_flow_graph(info.module(db), scopes.scopes(db));

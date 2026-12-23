@@ -5,7 +5,6 @@ package(default_visibility = ["//visibility:public"])
 rust_library(
     name = "starpls_common",
     srcs = glob(["src/**/*.rs"]),
-    aliases = {"@crates//salsa": "salsa"},
     deps = [
         "//crates/starpls_bazel",
         "//crates/starpls_syntax",

@@ -114,7 +114,7 @@ impl Slots {
         'outer: for (arg_index, arg) in args.iter().enumerate() {
             match arg {
                 Argument::Keyword {
-                    name: ref arg_name,
+                    name: arg_name,
                     expr,
                 } => {
                     // Look for either a keyword parameter matching this argument's

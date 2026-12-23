@@ -60,54 +60,28 @@ mod display;
 mod test_database;
 mod typeck;
 
-#[salsa::tracked]
-pub(crate) struct ModuleInfo {
+#[salsa::tracked(debug)]
+pub(crate) struct ModuleInfo<'db> {
+    #[tracked]
+    #[no_eq]
+    #[returns(clone)]
     pub file: File,
-    #[return_ref]
+    #[returns(ref)]
+    #[tracked]
+    #[no_eq]
     pub module: Module,
-    #[return_ref]
+    #[returns(ref)]
+    #[tracked]
+    #[no_eq]
     pub source_map: ModuleSourceMap,
 }
-
-#[salsa::jar(db = Db)]
-pub struct Jar(
-    lower,
-    ModuleInfo,
-    def::Function,
-    def::LoadStmt,
-    def::InternedString,
-    def::codeflow::CodeFlowGraphResult,
-    def::codeflow::code_flow_graph,
-    def::scope::ModuleScopes,
-    def::scope::module_scopes,
-    def::scope::module_scopes_query,
-    typeck::builtins::BuiltinDefs,
-    typeck::builtins::BuiltinFunction,
-    typeck::builtins::BuiltinGlobals,
-    typeck::builtins::BuiltinProvider,
-    typeck::builtins::BuiltinProviders,
-    typeck::builtins::BuiltinType,
-    typeck::builtins::BuiltinTypes,
-    typeck::builtins::builtin_globals_query,
-    typeck::builtins::builtin_providers_query,
-    typeck::builtins::builtin_types_query,
-    typeck::builtins::CommonAttributes,
-    typeck::builtins::common_attributes_query,
-    typeck::intrinsics::Intrinsics,
-    typeck::intrinsics::IntrinsicClass,
-    typeck::intrinsics::IntrinsicFieldTypes,
-    typeck::intrinsics::IntrinsicFunction,
-    typeck::intrinsics::IntrinsicFunctions,
-    typeck::intrinsics::intrinsic_types,
-    typeck::intrinsics::intrinsic_field_types,
-    typeck::intrinsics::intrinsic_functions,
-);
 
 /// Documentation for the `Target` type defined by Bazel.
 /// TODO(withered-magic): Find a better place to put this.
 const TARGET_DOC: &str = "The BUILD target for a dependency. Appears in the fields of `ctx.attr` corresponding to dependency attributes (`label` or `label_list`).";
 
-pub trait Db: salsa::DbWithJar<Jar> + starpls_common::Db {
+#[salsa::db]
+pub trait Db: starpls_common::Db {
     fn gcx(&self) -> &GlobalContext;
     fn set_builtin_defs(&mut self, dialect: Dialect, builtins: Builtins, rules: Builtins);
     fn get_builtin_defs(&self, dialect: &Dialect) -> BuiltinDefs;
@@ -121,7 +95,7 @@ pub trait Db: salsa::DbWithJar<Jar> + starpls_common::Db {
 /// This does not include diagnostics from type inference, which are reported
 /// by [`typeck::TyContext`] instead.
 pub fn diagnostics_for_file(db: &dyn Db, file: File) -> impl Iterator<Item = Diagnostic> {
-    module_scopes::accumulated::<Diagnostics>(db, file).into_iter()
+    module_scopes::accumulated::<Diagnostics>(db, file).into_iter().map(|d| d.0.clone())
 }
 
 pub struct Semantics<'a> {
@@ -133,7 +107,7 @@ impl<'a> Semantics<'a> {
         Self { db }
     }
 
-    pub fn parse(&self, file: File) -> Parse {
+    pub fn parse(&self, file: File) -> Parse<'_> {
         parse(self.db, file)
     }
 
@@ -860,8 +834,8 @@ impl From<scope::ScopeDef> for ScopeDef {
     }
 }
 
-#[salsa::tracked]
-pub(crate) fn lower(db: &dyn Db, file: File) -> ModuleInfo {
+#[salsa::tracked(returns(copy))]
+pub(crate) fn lower(db: &dyn Db, file: File) -> ModuleInfo<'_> {
     let parse = parse(db, file);
     let (module, source_map) = Module::new_with_source_map(db, file, parse.tree(db));
     ModuleInfo::new(db, file, module, source_map)

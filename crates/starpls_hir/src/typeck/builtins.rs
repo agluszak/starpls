@@ -53,21 +53,23 @@ use crate::TypeRef;
 
 const DEFAULT_DOC: &str = "See the [Bazel Build Encyclopedia](https://bazel.build/reference/be/overview) for more details.";
 
-#[salsa::tracked]
+#[salsa::input(debug)]
 pub(crate) struct BuiltinTypes {
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) types: FxHashMap<String, Ty>,
 }
 
-#[salsa::tracked]
+#[salsa::input(debug)]
 pub(crate) struct BuiltinType {
+    #[returns(clone)]
     pub(crate) name: Name,
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) fields: Vec<BuiltinField>,
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) methods: Vec<BuiltinFunction>,
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) doc: String,
+    #[returns(clone)]
     pub(crate) indexable_by: Option<(TypeRef, TypeRef)>,
 }
 
@@ -78,18 +80,18 @@ pub(crate) struct BuiltinField {
     pub(crate) doc: String,
 }
 
-#[salsa::tracked]
+#[salsa::input(debug)]
 pub(crate) struct BuiltinGlobals {
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) bzl_globals: APIGlobals,
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) bzlmod_globals: APIGlobals,
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) repo_globals: APIGlobals,
-    #[return_ref]
-    #[return_ref]
+    #[returns(ref)]
+    #[returns(ref)]
     pub(crate) cquery_globals: APIGlobals,
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) vendor_globals: APIGlobals,
 }
 
@@ -138,16 +140,17 @@ impl APIGlobals {
     }
 }
 
-#[salsa::tracked]
+#[salsa::input(debug)]
 pub(crate) struct BuiltinFunction {
+    #[returns(clone)]
     pub(crate) name: Name,
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) parent_type: Option<String>,
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) params: Vec<BuiltinFunctionParam>,
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) ret_type_ref: TypeRef,
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) doc: String,
 }
 
@@ -597,33 +600,33 @@ impl BuiltinFunctionParam {
     }
 }
 
-#[salsa::tracked]
+#[salsa::input(debug)]
 pub(crate) struct BuiltinProvider {
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) name: Name,
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) params: Vec<BuiltinFunctionParam>,
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) fields: Vec<BuiltinField>,
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) doc: String,
 }
 
-#[salsa::tracked]
+#[salsa::input(debug)]
 pub(crate) struct BuiltinProviders {
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) providers: FxHashMap<String, BuiltinProvider>,
 }
 
-#[salsa::input]
+#[salsa::input(debug)]
 pub struct BuiltinDefs {
-    #[return_ref]
+    #[returns(ref)]
     pub builtins: Builtins,
-    #[return_ref]
+    #[returns(ref)]
     pub rules: Builtins,
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(copy))]
 pub(crate) fn builtin_providers_query(db: &dyn Db, defs: BuiltinDefs) -> BuiltinProviders {
     // Collect all known provider types.
     let builtins = defs.builtins(db);
@@ -662,7 +665,7 @@ pub(crate) fn builtin_globals(db: &dyn Db, dialect: Dialect) -> BuiltinGlobals {
     builtin_globals_query(db, defs)
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(copy))]
 pub(crate) fn builtin_globals_query(db: &dyn Db, defs: BuiltinDefs) -> BuiltinGlobals {
     let builtins = defs.builtins(db);
     let rules = defs.rules(db);
@@ -705,7 +708,7 @@ pub(crate) fn builtin_types(db: &dyn Db, dialect: Dialect) -> BuiltinTypes {
     builtin_types_query(db, defs)
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(copy))]
 pub(crate) fn builtin_types_query(db: &dyn Db, defs: BuiltinDefs) -> BuiltinTypes {
     let mut types = FxHashMap::default();
     let builtins = defs.builtins(db);
@@ -925,11 +928,11 @@ fn builtin_provider(db: &dyn Db, ty: &Type, callable: Option<&Callable>) -> Buil
     )
 }
 
-#[salsa::tracked]
+#[salsa::input(debug)]
 pub(crate) struct CommonAttributes {
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) build: Vec<(Name, Attribute)>,
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) repository: Vec<(Name, Attribute)>,
 }
 
@@ -948,7 +951,7 @@ impl CommonAttributes {
     }
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(copy))]
 pub(crate) fn common_attributes_query(db: &dyn Db) -> CommonAttributes {
     let map_attrs = |attrs: Vec<attr::Attribute>| {
         attrs

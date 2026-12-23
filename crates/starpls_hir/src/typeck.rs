@@ -1471,7 +1471,7 @@ impl Rule {
             RuleKind::Repository => common.repository(db),
         }
         .iter()
-        .map(|(ref name, ref attr)| (name, attr));
+        .map(|(name, attr)| (name, attr));
 
         common_attrs
             .next()

@@ -15,15 +15,19 @@ use crate::typeck::{self};
 use crate::Db;
 use crate::Name;
 
-#[salsa::tracked]
+#[salsa::input(debug)]
 pub(crate) struct Intrinsics {
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) types: IntrinsicTypes,
 
     // Base classes for types with fields/methods.
+    #[returns(clone)]
     pub(crate) string_base_class: IntrinsicClass,
+    #[returns(clone)]
     pub(crate) bytes_base_class: IntrinsicClass,
+    #[returns(clone)]
     pub(crate) list_base_class: IntrinsicClass,
+    #[returns(clone)]
     pub(crate) dict_base_class: IntrinsicClass,
 }
 
@@ -63,11 +67,13 @@ impl Default for IntrinsicTypes {
     }
 }
 
-#[salsa::tracked]
+#[salsa::input(debug)]
 pub(crate) struct IntrinsicClass {
+    #[returns(clone)]
     pub(crate) name: Name,
+    #[returns(clone)]
     pub(crate) num_vars: usize,
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) fields: Vec<IntrinsicField>,
 }
 
@@ -88,13 +94,13 @@ impl IntrinsicField {
     }
 }
 
-#[salsa::tracked]
+#[salsa::input(debug)]
 pub(crate) struct IntrinsicFieldTypes {
-    #[return_ref]
+    #[returns(ref)]
     pub(crate) field_tys: Vec<Binders>,
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(copy))]
 pub(crate) fn intrinsic_field_types(db: &dyn Db, class: IntrinsicClass) -> IntrinsicFieldTypes {
     let field_tys = class
         .fields(db)
@@ -104,21 +110,25 @@ pub(crate) fn intrinsic_field_types(db: &dyn Db, class: IntrinsicClass) -> Intri
     IntrinsicFieldTypes::new(db, field_tys)
 }
 
-#[salsa::tracked]
+#[salsa::input(debug)]
 pub(crate) struct IntrinsicFunctions {
-    #[return_ref]
+    #[returns(ref)]
     pub functions: FxHashMap<Name, IntrinsicFunction>,
 }
 
-#[salsa::tracked]
+#[salsa::input(debug)]
 pub(crate) struct IntrinsicFunction {
+    #[returns(clone)]
     pub name: Name,
-    #[return_ref]
+    #[returns(ref)]
     pub doc: String,
+    #[returns(clone)]
     pub num_vars: usize,
-    #[return_ref]
+    #[returns(ref)]
     pub params: Vec<IntrinsicFunctionParam>,
+    #[returns(clone)]
     pub ret_ty: Ty,
+    #[returns(clone)]
     is_dict_constructor: bool,
 }
 
@@ -217,7 +227,7 @@ impl IntrinsicFunctionParam {
     }
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(copy))]
 pub(crate) fn intrinsic_functions(db: &dyn Db) -> IntrinsicFunctions {
     // TODO(withered-magic): Many of these signatures are wrong
     // since the implementation of Starlark's type system is still
@@ -781,7 +791,7 @@ zip(range(10), ["a", "b", "c"])         # [(0, "a"), (1, "b"), (2, "c")]
     IntrinsicFunctions::new(db, functions)
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(copy))]
 pub(crate) fn intrinsic_types(db: &dyn Db) -> Intrinsics {
     Intrinsics::new(
         db,

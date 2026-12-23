@@ -32,4 +32,11 @@ pub enum DiagnosticTag {
 }
 
 #[salsa::accumulator]
-pub struct Diagnostics(Diagnostic);
+#[derive(Debug)]
+pub struct Diagnostics(pub Diagnostic);
+
+impl Diagnostics {
+    pub fn push(db: &dyn crate::Db, diagnostic: Diagnostic) {
+        salsa::Accumulator::accumulate(Self(diagnostic), db);
+    }
+}

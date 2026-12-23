@@ -18,16 +18,6 @@ pub use crate::diagnostics::Severity;
 mod diagnostics;
 mod util;
 
-#[salsa::jar(db = Db)]
-pub struct Jar(
-    Diagnostics,
-    File,
-    LineIndexResult,
-    Parse,
-    parse,
-    line_index_query,
-);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Dialect {
     Standard,
@@ -63,7 +53,8 @@ pub enum ResolvedPath {
 }
 
 /// The base Salsa database. Supports file-related operations, like getting/setting file contents.
-pub trait Db: salsa::DbWithJar<Jar> {
+#[salsa::db]
+pub trait Db: salsa::Database {
     /// Creates a `File` in the database. This will overwrite the currently active
     /// `File` for the given `FileId`, if it exists.
     fn create_file(
@@ -109,12 +100,15 @@ pub enum FileInfo {
     },
 }
 
-#[salsa::input]
+#[salsa::input(debug)]
 pub struct File {
+    #[returns(clone)]
     pub id: FileId,
+    #[returns(clone)]
     pub dialect: Dialect,
+    #[returns(clone)]
     pub info: Option<FileInfo>,
-    #[return_ref]
+    #[returns(ref)]
     pub contents: String,
 }
 
@@ -132,13 +126,19 @@ impl File {
     }
 }
 
-#[salsa::tracked]
-pub struct Parse {
+#[salsa::tracked(debug)]
+pub struct Parse<'db> {
+    #[tracked]
+    #[no_eq]
+    #[returns(clone)]
     pub file: File,
+    #[tracked]
+    #[no_eq]
+    #[returns(clone)]
     module: ParseTree<Module>,
 }
 
-impl Parse {
+impl Parse<'_> {
     pub fn tree(&self, db: &dyn Db) -> Module {
         self.module(db).tree()
     }
@@ -148,8 +148,8 @@ impl Parse {
     }
 }
 
-#[salsa::tracked]
-pub fn parse(db: &dyn Db, file: File) -> Parse {
+#[salsa::tracked(returns(copy))]
+pub fn parse(db: &dyn Db, file: File) -> Parse<'_> {
     let parse = parse_module(file.contents(db), &mut |err| {
         Diagnostics::push(
             db,
@@ -167,14 +167,16 @@ pub fn parse(db: &dyn Db, file: File) -> Parse {
     Parse::new(db, file, parse)
 }
 
-#[salsa::tracked]
-struct LineIndexResult {
-    #[return_ref]
+#[salsa::tracked(debug)]
+struct LineIndexResult<'db> {
+    #[returns(ref)]
+    #[tracked]
+    #[no_eq]
     pub inner: LineIndex,
 }
 
-#[salsa::tracked]
-fn line_index_query(db: &dyn Db, file: File) -> LineIndexResult {
+#[salsa::tracked(returns(copy))]
+fn line_index_query(db: &dyn Db, file: File) -> LineIndexResult<'_> {
     let line_index = syntax_line_index(file.contents(db));
     LineIndexResult::new(db, line_index)
 }

@@ -118,7 +118,7 @@ pub(crate) fn find_references(
             .into_iter()
             .flat_map(|def| match &def {
                 ScopeDef::Variable(_) => Some(def),
-                ScopeDef::Callable(ref callable) if callable.is_user_defined() => Some(def),
+                ScopeDef::Callable(callable) if callable.is_user_defined() => Some(def),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -173,7 +173,7 @@ mod tests {
             .into_iter()
             .map(|location| (location.file_id, location.range))
             .collect::<Vec<_>>();
-        actual_locations.sort_by_key(|(_, range)| (range.start()));
+        actual_locations.sort_by_key(|(_, range)| range.start());
         actual_locations.sort_by_key(|(file_id, _)| *file_id);
 
         assert_eq!(fixture.selected_ranges, actual_locations);

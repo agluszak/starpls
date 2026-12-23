@@ -42,20 +42,22 @@ pub(crate) enum ExecutionScopeId {
     Lambda(ExprId),
 }
 
-#[salsa::tracked]
-pub(crate) struct ModuleScopes {
-    #[return_ref]
+#[salsa::tracked(debug)]
+pub(crate) struct ModuleScopes<'db> {
+    #[returns(ref)]
+    #[tracked]
+    #[no_eq]
     pub(crate) scopes: Scopes,
 }
 
-#[salsa::tracked]
-pub(crate) fn module_scopes_query(db: &dyn Db, info: ModuleInfo) -> ModuleScopes {
+#[salsa::tracked(returns(copy))]
+pub(crate) fn module_scopes_query<'db>(db: &'db dyn Db, info: ModuleInfo<'db>) -> ModuleScopes<'db> {
     let scopes = Scopes::new_for_module(db, info);
     ModuleScopes::new(db, scopes)
 }
 
-#[salsa::tracked]
-pub(crate) fn module_scopes(db: &dyn Db, file: File) -> ModuleScopes {
+#[salsa::tracked(returns(copy))]
+pub(crate) fn module_scopes(db: &dyn Db, file: File) -> ModuleScopes<'_> {
     let info = lower(db, file);
     module_scopes_query(db, info)
 }
@@ -163,7 +165,7 @@ struct FunctionData {
 }
 
 impl Scopes {
-    fn new_for_module(db: &dyn Db, info: ModuleInfo) -> Self {
+    fn new_for_module(db: &dyn Db, info: ModuleInfo<'_>) -> Self {
         ScopeCollector {
             db,
             deferred: VecDeque::new(),
