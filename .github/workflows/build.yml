@@ -2,44 +2,89 @@ name: Build
 
 on:
   push:
-    branches: ["main"]
+    branches: [main]
+    tags: ["v*"]
   pull_request:
-    branches: ["main"]
+    branches: [main]
 
-env:
-  CARGO_TERM_COLOR: always
+permissions:
+  contents: read
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-amd64
+          - runner: ubuntu-24.04-arm
+            platform: linux-aarch64
+          - runner: macos-15-intel
+            platform: darwin-amd64
+          - runner: macos-15
+            platform: darwin-arm64
+          - runner: windows-2025
+            platform: windows-amd64
+            suffix: .exe
     steps:
-      - uses: actions/checkout@v3
-      - name: Prepare for build
+      - uses: actions/checkout@v7
+      - uses: bazel-contrib/setup-bazel@0.19.2
+        with:
+          bazelisk-cache: true
+          repository-cache: true
+      - name: Enable Windows runfiles
+        if: runner.os == 'Windows'
+        shell: bash
         run: |
-          bazel/setup-ci.sh
-          mkdir -p editors/code/dist
-        env:
-          BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
-      - name: Build
-        run: bazel build //...
-      - name: Run tests
-        run: bazel test --build_tests_only //...
-
-  build-windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v3
-      - name: Prepare for build
+          echo 'startup --output_user_root=C:/b' >> .bazelrc
+          echo 'startup --windows_enable_symlinks' >> .bazelrc
+      - name: Test and build
+        shell: bash
         run: |
-          echo 'import %workspace%/bazel/remote-cache.bazelrc' >>.bazelrc
-          echo "build --remote_header=x-buildbuddy-api-key=$BUILDBUDDY_API_KEY" >>.bazelrc
-          echo "startup --output_user_root=C:/b" >>.bazelrc
-          echo "startup --windows_enable_symlinks" >>.bazelrc
-          mkdir -p editors/code/dist
+          bazel test -c opt //...
+          bazel build -c opt //crates/starpls
+      - name: Verify and stage executable
         shell: bash
         env:
-          BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
-      - name: Build
-        run: bazel build //crates/...
-      - name: Run tests
-        run: bazel test --build_tests_only //crates/...
+          ASSET: starpls-${{ matrix.platform }}${{ matrix.suffix }}
+        run: |
+          binary="bazel-bin/crates/starpls/starpls${{ matrix.suffix }}"
+          version=$("$binary" version)
+          echo "$version"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$version" = "starpls version: $GITHUB_REF_NAME"
+          fi
+          mkdir release
+          cp "$binary" "release/$ASSET"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: starpls-${{ matrix.platform }}
+          path: release/*
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: starpls-*
+          merge-multiple: true
+          path: release
+      - name: Package and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          chmod +x release/starpls-*
+          for file in release/starpls-{linux,darwin}-*; do
+            cp "$file" starpls
+            tar -czf "$file.tar.gz" starpls
+          done
+          cp release/starpls-windows-amd64.exe starpls.exe
+          zip release/starpls-windows-amd64.zip starpls.exe
+          gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

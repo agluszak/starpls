@@ -168,7 +168,7 @@ impl Server {
                 .cloned()
                 .collect::<Vec<_>>();
             let path = document_manager.lookup_by_file_id(file_id);
-            let uri = lsp_types::Url::from_file_path(path).unwrap();
+            let uri = convert::uri_from_path(path)?;
 
             drop(document_manager);
 
@@ -278,11 +278,7 @@ impl Server {
                         self.is_fetching_repos = false;
                         self.force_analysis_for_files.extend(files);
 
-                        // Fetching external repositories with `bazel query`, as in the case when bzlmod is disabled, often
-                        // results in a non-zero exit code because of errors that we don't really care about. Therefore, to
-                        // avoid noise, we only send an error message when fetching with `bazel fetch`, which is the case
-                        // when bzlmod is enabled.
-                        if !failed_repos.is_empty() && self.bzlmod_enabled {
+                        if !failed_repos.is_empty() {
                             self.send_error_message(&format!(
                                 "Failed to fetch external repositories: {}. Please check the server logs for more details.",
                                 failed_repos.join(", ")
@@ -346,7 +342,7 @@ impl Server {
     }
 
     fn respond(&mut self, resp: lsp_server::Response) {
-        if self.req_queue.incoming.complete(resp.id.clone()).is_some() {
+        if self.req_queue.incoming.complete(&resp.id).is_some() {
             self.connection.sender.send(resp.into()).unwrap();
         }
     }

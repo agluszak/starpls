@@ -15,10 +15,11 @@ use crate::event_loop;
 use crate::get_version;
 use crate::make_trigger_characters;
 
+const DEFAULT_DEBOUNCE_MS: u64 = 250;
 const COMPLETION_TRIGGER_CHARACTERS: &[char] = &['.', '"', '\'', '/', ':', '@'];
 const SIGNATURE_HELP_TRIGGER_CHARACTERS: &[char] = &['(', ',', ')'];
 
-#[derive(Args, Default)]
+#[derive(Args)]
 pub(crate) struct ServerCommand {
     /// Path to the Bazel binary.
     #[clap(long = "bazel_path")]
@@ -39,11 +40,23 @@ pub(crate) struct ServerCommand {
 
     /// After receiving an edit event, the amount of time in milliseconds
     /// the server will wait for additional events before running analysis
-    #[clap(long = "analysis_debounce_interval", default_value_t = 250)]
+    #[clap(long = "analysis_debounce_interval", default_value_t = DEFAULT_DEBOUNCE_MS)]
     pub(crate) analysis_debounce_interval: u64,
 
     #[command(flatten)]
     pub(crate) inference_options: InferenceOptions,
+}
+
+impl Default for ServerCommand {
+    fn default() -> Self {
+        Self {
+            bazel_path: None,
+            enable_label_completions: false,
+            goto_definition_skip_re_exports: false,
+            analysis_debounce_interval: DEFAULT_DEBOUNCE_MS,
+            inference_options: InferenceOptions::default(),
+        }
+    }
 }
 
 impl ServerCommand {
@@ -53,8 +66,7 @@ impl ServerCommand {
         // Create the transport over stdio.
         let (connection, io_threads) = Connection::stdio();
 
-        // Initialize the connection with server capabilities. For now, this consists
-        // only of `TextDocumentSyncKind.Full`.
+        // Advertise incremental text synchronization and the supported requests.
         let server_capabilities = serde_json::to_value(ServerCapabilities {
             completion_provider: Some(CompletionOptions {
                 trigger_characters: Some(make_trigger_characters(COMPLETION_TRIGGER_CHARACTERS)),

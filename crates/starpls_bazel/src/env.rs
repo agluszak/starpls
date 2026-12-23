@@ -95,12 +95,6 @@ pub fn make_module_bazel_builtins() -> Builtins {
         .into()
 }
 
-pub fn make_workspace_builtins() -> Builtins {
-    serde_json::from_str::<BuiltinsJson>(include_str!("../data/workspace.builtins.json"))
-        .expect("bug: invalid workspace.builtins.json")
-        .into()
-}
-
 pub fn make_repo_builtins() -> Builtins {
     serde_json::from_str::<BuiltinsJson>(include_str!("../data/repo.builtins.json"))
         .expect("bug: invalid repo.builtins.json")

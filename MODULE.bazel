@@ -1,74 +1,177 @@
-module(name = "starpls")
+module(
+    name = "starpls",
+    bazel_compatibility = [">=9.0.0"],
+)
 
-bazel_dep(name = "aspect_bazel_lib", version = "2.9.4")
-bazel_dep(name = "aspect_rules_js", version = "2.1.1")
-bazel_dep(name = "aspect_rules_swc", version = "2.0.1")
-bazel_dep(name = "aspect_rules_ts", version = "3.3.1")
-bazel_dep(name = "bazel_skylib", version = "1.7.1")
-bazel_dep(name = "hermetic_cc_toolchain", version = "3.1.1")
-bazel_dep(name = "protobuf", version = "29.0")
-bazel_dep(name = "rules_proto", version = "7.0.2")
-bazel_dep(name = "rules_rust", version = "0.53.0")
+bazel_dep(name = "hermetic_cc_toolchain", version = "4.3.0")
+bazel_dep(name = "rules_rust", version = "0.76.2")
 
-zig_toolchains = use_extension("@hermetic_cc_toolchain//toolchain:ext.bzl", "toolchains")
-use_repo(zig_toolchains, "zig_sdk")
+zig = use_extension("@hermetic_cc_toolchain//toolchain:ext.bzl", "toolchains")
+use_repo(zig, "zig_sdk")
 
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
 rust.toolchain(
     edition = "2021",
     extra_target_triples = ["aarch64-unknown-linux-gnu"],
-    versions = ["nightly/2023-12-06"],
+    versions = ["1.100.1"],
 )
 use_repo(rust, "rust_toolchains")
 
 register_toolchains("@rust_toolchains//:all")
 
-crate = use_extension(
-    "@rules_rust//crate_universe:extension.bzl",
-    "crate",
+crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+crate.spec(
+    package = "annotate-snippets",
+    version = "=0.12.18",
 )
-crate.from_cargo(
+crate.spec(
+    package = "anstream",
+    version = "=1.0.1",
+)
+crate.spec(
+    package = "anyhow",
+    version = "=1.0.105",
+)
+crate.spec(
+    features = ["derive"],
+    package = "clap",
+    version = "=4.6.10",
+)
+crate.spec(
+    package = "crossbeam",
+    version = "=0.8.5",
+)
+crate.spec(
+    package = "crossbeam-channel",
+    version = "=0.5.17",
+)
+crate.spec(
+    package = "dashmap",
+    version = "=6.2.1",
+)
+crate.spec(
+    package = "drop_bomb",
+    version = "=0.1.5",
+)
+crate.spec(
+    package = "either",
+    version = "=1.19.0",
+)
+crate.spec(
+    package = "env_logger",
+    version = "=0.11.13",
+)
+crate.spec(
+    package = "expect-test",
+    version = "=1.5.1",
+)
+crate.spec(
+    package = "id-arena",
+    version = "=2.3.0",
+)
+crate.spec(
+    package = "indexmap",
+    version = "=2.15.0",
+)
+crate.spec(
+    package = "itertools",
+    version = "=0.16.0",
+)
+crate.spec(
+    package = "line-index",
+    version = "=0.1.2",
+)
+crate.spec(
+    package = "log",
+    version = "=0.4.35",
+)
+crate.spec(
+    package = "lsp-server",
+    version = "=0.10.0",
+)
+crate.spec(
+    package = "lsp-types",
+    version = "=0.97.0",
+)
+crate.spec(
+    package = "memchr",
+    version = "=2.8.4",
+)
+crate.spec(
+    package = "parking_lot",
+    version = "=0.13.0",
+)
+crate.spec(
+    package = "prost",
+    version = "=0.14.6",
+)
+crate.spec(
+    package = "prost-build",
+    version = "=0.14.6",
+)
+crate.spec(
+    package = "protox",
+    version = "=0.10.0",
+)
+crate.spec(
+    package = "rayon",
+    version = "=1.12.0",
+)
+crate.spec(
+    package = "rowan",
+    version = "=0.17.0",
+)
+crate.spec(
+    package = "rustc-hash",
+    version = "=2.1.5",
+)
+crate.spec(
+    git = "https://github.com/withered-magic/salsa",
+    package = "salsa-2022",
+    package_alias = "salsa",
+    rev = "91fdda90b344ef74e9bf35c3a5bb0fbae22ed6fb",
+)
+crate.spec(
+    features = ["derive"],
+    package = "serde",
+    version = "=1.0.230",
+)
+crate.spec(
+    package = "serde_json",
+    version = "=1.0.157",
+)
+crate.spec(
+    package = "smallvec",
+    version = "=1.16.7",
+)
+crate.spec(
+    package = "smol_str",
+    version = "=0.3.7",
+)
+crate.spec(
+    package = "triomphe",
+    version = "=0.1.17",
+)
+crate.spec(
+    package = "unindent",
+    version = "=0.2.5",
+)
+crate.spec(
+    package = "url",
+    version = "=2.5.9",
+)
+crate.spec(
+    package = "walkdir",
+    version = "=3.1.1",
+)
+crate.from_specs(
     name = "crates",
-    cargo_lockfile = "Cargo.lock",
-    manifests = [
-        "//:Cargo.toml",
-        "//crates/starpls:Cargo.toml",
-        "//crates/starpls_bazel:Cargo.toml",
-        "//crates/starpls_common:Cargo.toml",
-        "//crates/starpls_hir:Cargo.toml",
-        "//crates/starpls_ide:Cargo.toml",
-        "//crates/starpls_intern:Cargo.toml",
-        "//crates/starpls_lexer:Cargo.toml",
-        "//crates/starpls_parser:Cargo.toml",
-        "//crates/starpls_syntax:Cargo.toml",
-        "//crates/starpls_test_util:Cargo.toml",
-        "//vendor/runfiles:Cargo.toml",
-        "//xtask:Cargo.toml",
+    supported_platform_triples = [
+        "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-apple-darwin",
+        "x86_64-pc-windows-msvc",
+        "x86_64-unknown-linux-gnu",
     ],
 )
 use_repo(crate, "crates")
-crate.annotation(
-    crate = "protoc-gen-prost",
-    gen_binaries = ["protoc-gen-prost"],
-)
-crate.annotation(
-    crate = "protoc-gen-tonic",
-    gen_binaries = ["protoc-gen-tonic"],
-)
-
-register_toolchains("//:prost_toolchain")
-
-rules_ts_ext = use_extension("@aspect_rules_ts//ts:extensions.bzl", "ext", dev_dependency = True)
-rules_ts_ext.deps(
-    ts_integrity = "sha512-pXWcraxM0uxAS+tN0AG/BF2TyqmHO014Z070UsJ+pFvYuRSq8KH8DmWpnbXe0pEPDHXZV3FcAbJkijJ5oNEnWw==",
-    ts_version_from = "//editors/code:package.json",
-)
-use_repo(rules_ts_ext, "npm_typescript")
-
-npm = use_extension("@aspect_rules_js//npm:extensions.bzl", "npm", dev_dependency = True)
-npm.npm_translate_lock(
-    name = "npm",
-    pnpm_lock = "//editors/code:pnpm-lock.yaml",
-    verify_node_modules_ignored = "//:.bazelignore",
-)
-use_repo(npm, "npm")

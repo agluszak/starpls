@@ -1,4 +1,3 @@
-load("@crates//:defs.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
@@ -6,23 +5,25 @@ package(default_visibility = ["//visibility:public"])
 rust_library(
     name = "starpls_ide",
     srcs = glob(["src/**/*.rs"]),
-    aliases = {
-        "@crates//:salsa": "salsa",
-    },
-    deps = all_crate_deps() + [
+    aliases = {"@crates//salsa": "salsa"},
+    deps = [
         "//crates/starpls_bazel",
         "//crates/starpls_common",
         "//crates/starpls_hir",
         "//crates/starpls_syntax",
         "//crates/starpls_test_util",
+        "@crates//anyhow",
+        "@crates//dashmap",
+        "@crates//memchr",
+        "@crates//rustc-hash",
+        "@crates//salsa",
+        "@crates//unindent",
     ],
 )
 
 rust_test(
     name = "starpls_ide_test",
-    aliases = {
-        "@crates//:salsa": "salsa",
-    },
+    aliases = {"@crates//salsa": "salsa"},
     crate = ":starpls_ide",
-    deps = all_crate_deps(normal_dev = True),
+    deps = ["@crates//expect-test"],
 )

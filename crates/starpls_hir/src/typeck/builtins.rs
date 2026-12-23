@@ -9,7 +9,6 @@ use starpls_bazel::builtin::Callable;
 use starpls_bazel::builtin::Param;
 use starpls_bazel::builtin::Type;
 use starpls_bazel::builtin::Value;
-use starpls_bazel::env::make_workspace_builtins;
 use starpls_bazel::env::{self};
 use starpls_bazel::Builtins;
 use starpls_bazel::BUILTINS_TYPES_DENY_LIST;
@@ -88,7 +87,6 @@ pub(crate) struct BuiltinGlobals {
     #[return_ref]
     pub(crate) repo_globals: APIGlobals,
     #[return_ref]
-    pub(crate) workspace_globals: APIGlobals,
     #[return_ref]
     pub(crate) cquery_globals: APIGlobals,
     #[return_ref]
@@ -687,8 +685,6 @@ pub(crate) fn builtin_globals_query(db: &dyn Db, defs: BuiltinDefs) -> BuiltinGl
     );
     let repo_globals =
         APIGlobals::from_values(db, providers, env::make_repo_builtins().global.iter());
-    let workspace_globals =
-        APIGlobals::from_values(db, providers, env::make_workspace_builtins().global.iter());
     let cquery_globals =
         APIGlobals::from_values(db, providers, env::make_cquery_builtins().global.iter());
     let vendor_globals =
@@ -699,7 +695,6 @@ pub(crate) fn builtin_globals_query(db: &dyn Db, defs: BuiltinDefs) -> BuiltinGl
         bzl_globals,
         bzlmod_globals,
         repo_globals,
-        workspace_globals,
         cquery_globals,
         vendor_globals,
     )
@@ -740,19 +735,9 @@ pub(crate) fn builtin_types_query(db: &dyn Db, defs: BuiltinDefs) -> BuiltinType
         let mut fields = Vec::new();
         let mut methods = Vec::new();
         let mut seen_methods = HashSet::new();
-        let workspace_builtins = make_workspace_builtins();
 
-        // Special handling for the "native" type, which includes all native rules.
         if type_.name == "native" {
-            // We also add symbols that are normally only available from `WORKSPACE` files, like
-            // `register_execution_platforms` and `register_toolchains`. This is technically
-            // incorrect if bzlmod is enabled, so we should revisit this approach in the future.
-            for rule in rules.global.iter().chain(
-                workspace_builtins
-                    .global
-                    .iter()
-                    .filter(|global| !["workspace"].contains(&global.name.as_str())),
-            ) {
+            for rule in &rules.global {
                 if let Some(callable) = &rule.callable {
                     if seen_methods.contains(&rule.name.as_str()) {
                         continue;

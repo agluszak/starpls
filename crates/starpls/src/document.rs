@@ -10,7 +10,6 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use anyhow::bail;
 use crossbeam_channel::Sender;
-use dashmap::DashMap;
 use indexmap::IndexSet;
 use parking_lot::RwLock;
 use rustc_hash::FxHasher;
@@ -196,11 +195,8 @@ pub(crate) struct DefaultFileLoader {
     bazel_client: Arc<dyn BazelClient>,
     interner: Arc<PathInterner>,
     workspace: PathBuf,
-    workspace_name: Option<String>,
     external_output_base: PathBuf,
-    cached_load_results: DashMap<String, PathBuf>,
     fetch_repo_sender: Sender<Task>,
-    bzlmod_enabled: bool,
 }
 
 impl DefaultFileLoader {
@@ -208,43 +204,16 @@ impl DefaultFileLoader {
         bazel_client: Arc<dyn BazelClient>,
         interner: Arc<PathInterner>,
         workspace: PathBuf,
-        workspace_name: Option<String>,
         external_output_base: PathBuf,
         fetch_repo_sender: Sender<Task>,
-        bzlmod_enabled: bool,
     ) -> Self {
         Self {
             bazel_client,
             interner,
             workspace,
-            workspace_name,
             external_output_base,
-            cached_load_results: Default::default(),
             fetch_repo_sender,
-            bzlmod_enabled,
         }
-    }
-
-    fn make_cache_key(&self, repo_kind: &RepoKind, path: &str, from: FileId) -> String {
-        format!("{:?}-{:?}-{:?}", repo_kind, path, from.0)
-    }
-
-    fn read_cache_result(&self, repo_kind: &RepoKind, path: &str, from: FileId) -> Option<PathBuf> {
-        let key = self.make_cache_key(repo_kind, path, from);
-        self.cached_load_results
-            .get(&key)
-            .map(|path_buf| path_buf.clone())
-    }
-
-    fn record_cache_result(
-        &self,
-        repo_kind: &RepoKind,
-        path: &str,
-        from: FileId,
-        resolved_path: PathBuf,
-    ) {
-        let key = self.make_cache_key(repo_kind, path, from);
-        self.cached_load_results.insert(key, resolved_path);
     }
 }
 
@@ -255,58 +224,18 @@ struct ResolvedLabel {
 
 impl DefaultFileLoader {
     fn resolve_label(&self, label: &Label, from: FileId) -> anyhow::Result<Option<ResolvedLabel>> {
-        let repo_kind = label.kind();
+        let from_path = self.interner.lookup_by_file_id(from);
         let mut canonical_repo_res = None;
-        let (root, package) = match &repo_kind {
-            RepoKind::Apparent if self.bzlmod_enabled => {
-                let from_path = self.interner.lookup_by_file_id(from);
-                let from_repo = try_opt!(self.repo_for_path(&from_path));
-                let canonical_repo = self
-                    .bazel_client
-                    .resolve_repo_from_mapping(label.repo(), from_repo)?;
-                match canonical_repo {
-                    Some(canonical_repo) => (
-                        if canonical_repo.is_empty() {
-                            self.workspace.clone()
-                        } else {
-                            canonical_repo_res = Some(canonical_repo.clone());
-                            self.external_output_base.join(canonical_repo)
-                        },
-                        PathBuf::new(),
-                    ),
-                    None => {
-                        bail!(
-                            "Could not resolve repository \"{}{}\" from current repository mapping",
-                            match label.kind() {
-                                RepoKind::Canonical => "@@",
-                                _ => "@",
-                            },
-                            label.repo()
-                        )
-                    }
-                }
-            }
+        let (root, package) = match label.kind() {
             RepoKind::Canonical | RepoKind::Apparent => {
-                if !label.repo().is_empty() {
-                    canonical_repo_res = Some(label.repo().to_string());
-                }
-
-                if self.workspace_name.as_deref() == Some(label.repo()) || label.repo().is_empty() {
-                    (self.workspace.clone(), PathBuf::new())
-                } else {
-                    (self.external_output_base.join(label.repo()), PathBuf::new())
-                }
+                let name = self.canonical_repo(label, &from_path)?;
+                let root = self.repo_root(&name);
+                canonical_repo_res = (!name.is_empty()).then_some(name);
+                (root, PathBuf::new())
             }
-            RepoKind::Current => {
-                // Find the Bazel workspace root.
-                let from_path = self.interner.lookup_by_file_id(from);
-                match starpls_bazel::resolve_workspace(from_path)? {
-                    Some(root) => root,
-                    None => {
-                        bail!("not in a Bazel workspace")
-                    }
-                }
-            }
+            RepoKind::Current => self
+                .resolve_workspace(&from_path)
+                .ok_or_else(|| anyhow!("not in a Bazel repository"))?,
         };
 
         // Loading targets using a relative label causes them to be resolved from the closest package to the importing file.
@@ -321,6 +250,51 @@ impl DefaultFileLoader {
             resolved_path,
             canonical_repo: canonical_repo_res,
         }))
+    }
+
+    fn resolve_workspace(&self, from: &Path) -> Option<(PathBuf, PathBuf)> {
+        // Generated repositories can lack both MODULE.bazel and REPO.bazel.
+        let root = self.repo_for_path(from).map(|name| self.repo_root(name));
+        let mut package = None;
+        for dir in from.parent()?.ancestors() {
+            if package.is_none()
+                && (dir.join("BUILD.bazel").is_file() || dir.join("BUILD").is_file())
+            {
+                package = Some(dir);
+            }
+            if root.as_deref() == Some(dir)
+                || dir.join("MODULE.bazel").is_file()
+                || dir.join("REPO.bazel").is_file()
+            {
+                return Some((dir.to_owned(), package.unwrap_or(dir).to_owned()));
+            }
+        }
+        None
+    }
+
+    fn canonical_repo(&self, label: &Label, from: &Path) -> anyhow::Result<String> {
+        if label.kind() == RepoKind::Canonical {
+            return Ok(label.repo().to_owned());
+        }
+        let from_repo = self
+            .repo_for_path(from)
+            .ok_or_else(|| anyhow!("{} is outside the Bazel project", from.display()))?;
+        self.bazel_client
+            .resolve_repo_from_mapping(label.repo(), from_repo)?
+            .ok_or_else(|| {
+                anyhow!(
+                    "Could not resolve repository @{} from current repository mapping",
+                    label.repo()
+                )
+            })
+    }
+
+    fn repo_root(&self, canonical: &str) -> PathBuf {
+        if canonical.is_empty() {
+            self.workspace.clone()
+        } else {
+            self.external_output_base.join(canonical)
+        }
     }
 
     fn maybe_intern_file(
@@ -363,7 +337,7 @@ impl DefaultFileLoader {
         Ok((file_id, contents))
     }
 
-    fn repo_for_path<'a>(&'a self, path: &'a Path) -> Option<&str> {
+    fn repo_for_path<'a>(&self, path: &'a Path) -> Option<&'a str> {
         match path.strip_prefix(&self.external_output_base) {
             Ok(stripped) => stripped
                 .components()
@@ -463,17 +437,10 @@ impl FileLoader for DefaultFileLoader {
                     bail!("cannot load a non-bzl file");
                 }
 
-                let repo_kind = label.kind();
-                let (resolved_path, canonical_repo) = match self
-                    .read_cache_result(&repo_kind, path, from)
-                {
-                    Some(path) => (path, None),
-                    None => {
-                        let res = try_opt!(self.resolve_label(&label, from)?);
-                        self.record_cache_result(&repo_kind, path, from, res.resolved_path.clone());
-                        (res.resolved_path, res.canonical_repo)
-                    }
-                };
+                let ResolvedLabel {
+                    resolved_path,
+                    canonical_repo,
+                } = try_opt!(self.resolve_label(&label, from)?);
 
                 let is_external = !resolved_path.starts_with(&self.workspace);
                 (
@@ -536,9 +503,7 @@ impl FileLoader for DefaultFileLoader {
             }
             Dialect::Bazel => {
                 // Determine the loading file's workspace root and package.
-                let (mut root, package) = try_opt!(starpls_bazel::resolve_workspace(
-                    self.interner.lookup_by_file_id(from),
-                )?);
+                let (mut root, package) = try_opt!(self.resolve_workspace(&from_path));
                 let (label, err) = match Label::parse(path) {
                     Ok(label) => (label, None),
                     Err(PartialParse { partial, err }) => (partial, Some(err)),
@@ -549,32 +514,27 @@ impl FileLoader for DefaultFileLoader {
                     && err != Some(ParseError::InvalidRepo)
                 {
                     return Ok(match label.kind() {
-                        RepoKind::Apparent if self.bzlmod_enabled => Some(
+                        RepoKind::Apparent => Some(
                             self.bazel_client
-                                .repo_mapping_keys("")?
+                                .repo_mapping_keys(try_opt!(self.repo_for_path(&from_path)))?
                                 .into_iter()
                                 .map(|repo| LoadItemCandidate {
                                     kind: LoadItemCandidateKind::Directory,
-                                    path: repo.to_string(),
+                                    path: repo,
                                     replace_trailing_slash: false,
                                 })
                                 .collect(),
                         ),
-                        RepoKind::Canonical | RepoKind::Apparent => Some(
+                        RepoKind::Canonical => Some(
                             fs::read_dir(&self.external_output_base)?
                                 .filter_map(|entry| {
                                     let entry = entry.ok()?;
-                                    entry.file_type().ok()?.is_dir().then(|| LoadItemCandidate {
+                                    entry.path().is_dir().then(|| LoadItemCandidate {
                                         kind: LoadItemCandidateKind::Directory,
                                         path: entry.file_name().to_string_lossy().to_string(),
                                         replace_trailing_slash: false,
                                     })
                                 })
-                                .chain(self.workspace_name.as_ref().map(|name| LoadItemCandidate {
-                                    kind: LoadItemCandidateKind::Directory,
-                                    path: name.clone(),
-                                    replace_trailing_slash: false,
-                                }))
                                 .collect(),
                         ),
                         _ => None,
@@ -583,23 +543,7 @@ impl FileLoader for DefaultFileLoader {
 
                 match label.kind() {
                     RepoKind::Apparent | RepoKind::Canonical => {
-                        root = if self.bzlmod_enabled {
-                            let from_repo = try_opt!(self.repo_for_path(&from_path));
-                            let canonical_repo = try_opt!(self
-                                .bazel_client
-                                .resolve_repo_from_mapping(label.repo(), from_repo)?);
-                            if canonical_repo.is_empty() {
-                                self.workspace.clone()
-                            } else {
-                                self.external_output_base.join(canonical_repo)
-                            }
-                        } else if self.workspace_name.as_deref() == Some(label.repo())
-                            || label.repo().is_empty()
-                        {
-                            self.workspace.clone()
-                        } else {
-                            self.external_output_base.join(label.repo())
-                        };
+                        root = self.repo_root(&self.canonical_repo(&label, &from_path)?);
                     }
                     RepoKind::Current => {}
                 }
@@ -757,9 +701,6 @@ pub(crate) fn dialect_and_api_context_for_workspace_path(
         "VENDOR.bazel" => (Dialect::Bazel, Some(APIContext::Vendor)),
         "MODULE.bazel" => (Dialect::Bazel, Some(APIContext::Module)),
         path if path.ends_with(".MODULE.bazel") => (Dialect::Bazel, Some(APIContext::Module)),
-        "WORKSPACE" | "WORKSPACE.bazel" | "WORKSPACE.bzlmod" => {
-            (Dialect::Bazel, Some(APIContext::Workspace))
-        }
         path if path.ends_with(".BUILD.bazel") || path.ends_with(".BUILD") => {
             (Dialect::Bazel, Some(APIContext::Build))
         }

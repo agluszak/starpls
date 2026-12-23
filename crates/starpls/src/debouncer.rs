@@ -25,8 +25,10 @@ impl AnalysisDebouncer {
                         Ok(file_ids) => pending_file_ids.extend(file_ids),
                         Err(RecvTimeoutError::Disconnected) => break,
                         Err(RecvTimeoutError::Timeout) => {
-                            sink.send(Task::AnalysisRequested(pending_file_ids.drain().collect()))
-                                .unwrap();
+                            let task = Task::AnalysisRequested(pending_file_ids.drain().collect());
+                            if sink.send(task).is_err() {
+                                break;
+                            }
                             active = false;
                         }
                     }

@@ -84,7 +84,7 @@ where
                     .ok()??;
                 let range = convert::lsp_range_from_text_range(target_range, target_line_index);
                 lsp_types::Location {
-                    uri: lsp_types::Url::from_file_path(
+                    uri: convert::uri_from_path(
                         snapshot
                             .document_manager
                             .read()
@@ -95,7 +95,7 @@ where
                 }
             }
             LocationLink::External { target_path, .. } => lsp_types::Location {
-                uri: lsp_types::Url::from_file_path(target_path).ok()?,
+                uri: convert::uri_from_path(target_path).ok()?,
                 range: Default::default(),
             },
         };
@@ -122,7 +122,7 @@ where
                     }),
                     target_range: range?,
                     target_selection_range: range?,
-                    target_uri: lsp_types::Url::from_file_path(
+                    target_uri: convert::uri_from_path(
                         snapshot
                             .document_manager
                             .read()
@@ -139,7 +139,7 @@ where
                     .and_then(|range| convert::lsp_range_from_text_range(range, source_line_index)),
                 target_range: Default::default(),
                 target_selection_range: Default::default(),
-                target_uri: lsp_types::Url::from_file_path(target_path).ok()?,
+                target_uri: convert::uri_from_path(target_path).ok()?,
             },
         };
 

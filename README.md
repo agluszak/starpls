@@ -3,74 +3,21 @@
 
 ## Installation
 
-### VSCode
-
-Make sure you have at least the [0.10.0](https://github.com/bazelbuild/vscode-bazel/releases/tag/0.10.0) version of the [vscode-bazel](https://github.com/bazelbuild/vscode-bazel) extension installed, as it adds support for launching a language server.
-
-If you're on a Mac with Apple Silicon, then you can install `starpls` with Homebrew and skip ahead to the section about configuring VSCode:
-
-```sh
-brew install withered-magic/brew/starpls
-```
-
-Otherwise, you can grab a release from the [releases page](https://github.com/withered-magic/starpls/releases). Make sure to download the appropriate version for your OS and architecture! After downloading the binary, make sure to adjust its permissions to make it executable, e.g.
-
-```sh
-chmod +x starpls-darwin-arm64
-```
-
-Additionally, on Mac OS, you may see an error similar to
-
-```
-“starpls-darwin-arm64” can’t be opened because Apple cannot check it for malicious software.
-```
-
-To fix this, click `Show in Finder`, then right-click on the `starpls-darwin-arm64` executable, click `Open`, and select `Open` in the warning that comes up. This will cause the `com.apple.quarantine` xattr to be removed from the executable and will stop the warning from appearing further.
-
-Either way, at this point you can put the executable somewhere on your `$PATH`.
-
-Once done, add the following to your VSCode configuration and reload VSCode for it to take effect:
-
-```json
-{
-  "bazel.lsp.command": "starpls"
-}
-```
-
-Experimental features are enabled through flags on the `starpls server` subcommand. For example:
-
-```jsonc
-{
-    "bazel.lsp.command": "starpls",
-    // Note the first argument is "server", which is required because the flags exist only
-    // on the "starpls server" subcommand (and not the top-level "starpls" command).
-    "bazel.lsp.args": ["server", "--experimental_infer_ctx_attributes"]
-}
-```
-
-Note: If you don't put `starpls` directly on the `$PATH`, then for `bazel.lsp.command` you'll have to specify the absolute path to the `starpls` executable instead. Additionally, if your VSCode setup also has any tasks that run Bazel commands on open, those might temporarily block the server from starting up because of the Bazel lock; the server will still spin up once it is able to acquire the lock.
-
-Alternatively, you can build `starpls` with Bazel:
-
-```
-bazel run -c opt //editors/code:copy_starpls
-```
-
-This builds the executable and copies it to `<repository_root>/editors/code/bin/starpls`. From there, you can add it to the `$PATH` or copy it to a different directory, remembering to update the extension settings as detailed above.
+For Bazel projects, use Bazel 9 or newer with a `MODULE.bazel` file. Starpls
+looks for `bazel` on PATH and falls back to `bazelisk`. To select an executable
+explicitly, use `starpls server --bazel_path /path/to/bazel`.
 
 ### Zed
 
-Install the [zed-starlark](https://github.com/zaucy/zed-starlark) extension.
+Install [agluszak/zed-starlark](https://github.com/agluszak/zed-starlark) as a
+development extension in Zed.
 
-### Neovim via nvim-lspconfig
-Make sure you've installed and configured [nvim-lspconfig](https://github.com/neovim/nvim-lspconfig) in a way that works for you.
+### Other editors
 
-Install using homebrew as described above, then do the following in your init.lua:
-```lua
-require("lspconfig").starpls.setup { }
-```
-
-You can see the config info [here](https://github.com/neovim/nvim-lspconfig/blob/master/lua/lspconfig/configs/starpls.lua).
+Download the binary for your platform from [this fork's releases](https://github.com/agluszak/starpls/releases).
+Rename it to `starpls` (or `starpls.exe` on Windows), make it executable on Unix
+with `chmod +x starpls`, and put it on PATH. Configure your editor to launch
+`starpls server` over standard input and output.
 
 ## Tips and Tricks
 
@@ -186,17 +133,26 @@ my_rule(
 
 ## Development
 
-`starpls` currently requires a nightly build of Rust, due to usage of `trait_upcasting` as specified by [RFC3324](https://rust-lang.github.io/rfcs/3324-dyn-upcasting.html).
+[Bazelisk](https://github.com/bazelbuild/bazelisk) reads the Bazel pin from
+`.bazelversion`. Bazel fetches Rust and the dependencies declared in
+`MODULE.bazel`. The protobuf generator is built from Rust sources. Linux builds
+use the Zig toolchain. macOS and Windows builds use the platform linker and SDK.
 
-### Prerequisites
+```sh
+bazelisk test //...
+bazelisk build -c opt //crates/starpls
+bazel-bin/crates/starpls/starpls version
+bazel-bin/crates/starpls/starpls check MODULE.bazel
+```
 
-- `pnpm`, for managing Node dependencies
-- `protoc`, for compiling `builtin.proto`
+Run `bazelisk run //xtask -- update-parser-test-data` to refresh parser fixtures.
+After changing a crate version, run `bazelisk test //...` and commit the updated
+`MODULE.bazel.lock` with `MODULE.bazel`. The lock contains the transitive crate
+resolution. No separate Cargo workspace is required.
 
-Steps to get up and running:
-1. Run `pnpm install` in `editors/code`.
-2. Open VSCode, `Run and Debug > Run Extension (Debug Build)`.
-3. In the extension development host, open a `.star` file and enjoy syntax highlighting and error messages!
+Release tags must match the binary target's version in
+`crates/starpls/BUILD.bazel` with a leading `v`. The release workflow tests the
+server and verifies its version on each supported platform before publishing.
 
 ## Known Issues
 
@@ -204,8 +160,9 @@ Steps to get up and running:
 - Type checker shows some false positives, especially when the definitions from the builtins proto are incorrect.
     - Because of these two issues, some type checking diagnostics are currently set to display as warnings.
 - Type checking + goto definition for symbols loaded from external dependencies will only work if those dependencies have already been fetched. If you see `Could not resolve module` warnings in `load` statements, make sure to run `bazel fetch //...` to make sure the external output base is up-to-date.
-- When `--enable-bzlmod` is set, type checking/goto definition may be slow for a given file the first time it is loaded. This is because resolution of repo mappings, done with `bazel mod dump_repo_mappings`, is done lazily.
-    - Additionally, when new dependencies are added, the language server needs to be restarted to refresh the mappings. This is due to the fact that repo mappings are cached, which is necessary to avoid slow type checking.
+- The first request for a repository mapping runs `bazel mod dump_repo_mapping`. Saving a module file clears the mapping cache.
+
+See [follow-up work](FOLLOW_UPS.md) for larger changes.
 
 ## Acknowledgements
 

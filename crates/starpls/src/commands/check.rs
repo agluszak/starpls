@@ -5,8 +5,9 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use annotate_snippets::AnnotationKind;
+use annotate_snippets::Group;
 use annotate_snippets::Level;
-use annotate_snippets::Message;
 use annotate_snippets::Renderer;
 use annotate_snippets::Snippet;
 use anyhow::anyhow;
@@ -55,8 +56,11 @@ pub(crate) struct CheckCommand {
 impl CheckCommand {
     pub(crate) fn run(self) -> anyhow::Result<()> {
         let bazel_client = Arc::new(BazelCLI::default());
-        let bazel_cx = BazelContext::new(&*bazel_client)
+        let mut bazel_cx = BazelContext::new(&*bazel_client)
             .map_err(|err| anyhow!("failed to initialize Bazel context: {}", err))?;
+        if let Some(output_base) = self.output_base {
+            bazel_cx.info.output_base = output_base.into();
+        }
         let builtins = load_bazel_builtins();
         let (fetch_repo_sender, _) = crossbeam_channel::unbounded();
         let interner = Arc::new(PathInterner::default());
@@ -64,10 +68,8 @@ impl CheckCommand {
             bazel_client,
             interner.clone(),
             bazel_cx.info.workspace.clone(),
-            bazel_cx.info.workspace_name.clone(),
             bazel_cx.info.output_base.join("external"),
             fetch_repo_sender,
-            bazel_cx.bzlmod_enabled,
         );
 
         let mut analysis = Analysis::new(
@@ -118,23 +120,20 @@ struct Checker {
     ignored_files: HashSet<PathBuf>,
 }
 
-fn diagnostic_to_message<'a>(
-    diagnostic: &'a Diagnostic,
-    metadata: &'a FileMetadata,
-) -> Message<'a> {
+fn diagnostic_to_message<'a>(diagnostic: &'a Diagnostic, metadata: &'a FileMetadata) -> Group<'a> {
     let start: usize = diagnostic.range.range.start().into();
     let end: usize = diagnostic.range.range.end().into();
     let level = match diagnostic.severity {
-        Severity::Info => Level::Info,
-        Severity::Warning => Level::Warning,
-        Severity::Error => Level::Error,
+        Severity::Info => Level::INFO,
+        Severity::Warning => Level::WARNING,
+        Severity::Error => Level::ERROR,
     };
-    level.title(&diagnostic.message).snippet(
+    level.primary_title(diagnostic.message.as_str()).element(
         Snippet::source(&metadata.contents)
-            .origin(metadata.path.as_os_str().to_str().unwrap_or(""))
+            .path(metadata.path.to_string_lossy())
             .fold(true)
             .line_start(1)
-            .annotation(level.span(start..end)),
+            .annotation(AnnotationKind::Primary.span(start..end)),
     )
 }
 
@@ -193,7 +192,7 @@ impl Checker {
         is_explicit: bool,
         extensions: &[&str],
     ) -> anyhow::Result<()> {
-        let canonical_path = PathBuf::from(&path).canonicalize()?;
+        let canonical_path = path.canonicalize()?;
         if self.interner.lookup_by_path_buf(&canonical_path).is_some() {
             return Ok(());
         }
@@ -259,7 +258,7 @@ impl Checker {
             }
             anstream::print!(
                 "{}\n\n",
-                renderer.render(diagnostic_to_message(&diagnostic, metadata))
+                renderer.render(&[diagnostic_to_message(&diagnostic, metadata)])
             );
         }
         Ok(())
@@ -275,11 +274,9 @@ impl Checker {
         ignored_files.sort();
 
         for path in ignored_files {
-            anstream::print!(
-                "{}\n\n",
-                Renderer::styled().render(
-                    Level::Warning.title(&format!("non-Starlark file {:?} was ignored", path))
-                )
+            print_summary(
+                Level::WARNING,
+                format!("non-Starlark file {} was ignored", path.display()),
             );
             num_warnings += 1;
         }
@@ -299,32 +296,24 @@ impl Checker {
         }
 
         if num_errors > 0 {
+            let mut message = format!("failed with {num_errors} errors");
             if num_warnings > 0 {
-                anstream::println!(
-                    "{}",
-                    Renderer::styled().render(Level::Error.title(&format!(
-                        "failed with {} errors and {} warnings",
-                        num_errors, num_warnings
-                    )))
-                );
-            } else {
-                anstream::println!(
-                    "{}",
-                    Renderer::styled()
-                        .render(Level::Error.title(&format!("failed with {} errors", num_errors)))
-                );
+                message.push_str(&format!(" and {num_warnings} warnings"));
             }
+            print_summary(Level::ERROR, message);
             std::process::exit(1);
         }
         if num_warnings > 0 {
-            anstream::println!(
-                "{}",
-                Renderer::styled().render(
-                    Level::Warning.title(&format!("passed with {} warnings", num_warnings))
-                )
+            print_summary(
+                Level::WARNING,
+                format!("passed with {num_warnings} warnings"),
             );
         }
-
         Ok(())
     }
+}
+
+fn print_summary(level: Level<'_>, message: String) {
+    let group = Group::with_title(level.primary_title(message));
+    anstream::println!("{}", Renderer::styled().render(&[group]));
 }

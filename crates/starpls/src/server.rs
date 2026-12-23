@@ -41,8 +41,6 @@ use crate::event_loop::Task;
 use crate::task_pool::TaskPool;
 use crate::task_pool::TaskPoolHandle;
 
-const BAZEL_INIT_ERR_MESSAGE: &str = "Failed to fetch Bazel configuration! Please check the language server logs for more details. Certain features may not work correctly until the underlying issue is fixed.";
-
 pub(crate) struct Server {
     pub(crate) config: Arc<ServerConfig>,
     pub(crate) connection: Connection,
@@ -60,7 +58,6 @@ pub(crate) struct Server {
     pub(crate) fetched_repos: FxHashSet<String>,
     pub(crate) is_fetching_repos: bool,
     pub(crate) is_refreshing_all_workspace_targets: bool,
-    pub(crate) bzlmod_enabled: bool,
 }
 
 pub(crate) struct ServerSnapshot {
@@ -76,32 +73,27 @@ impl Server {
         let task_pool = TaskPool::with_num_threads(task_pool_sender.clone(), 4)?;
         let task_pool_handle = TaskPoolHandle::new(task_pool_receiver, task_pool);
 
-        // Check if the user specified a path to the Bazel executable.
-        let bazel_path = config
-            .args
-            .bazel_path
-            .clone()
-            .unwrap_or("bazel".to_string());
-
-        debug!(
-            "fetching Bazel configuration using Bazel executable at {:?}",
-            bazel_path
+        let bazel_client = Arc::new(
+            config
+                .args
+                .bazel_path
+                .as_ref()
+                .map(BazelCLI::new)
+                .unwrap_or_default(),
         );
-
         // Determine Bazel configuration.
-        let mut has_bazel_init_err = false;
-        let bazel_client = Arc::new(BazelCLI::new(&bazel_path));
+        let mut bazel_init_error = None;
         let bazel_cx = match BazelContext::new(&*bazel_client) {
             Ok(cx) => cx,
             Err(err) => {
-                has_bazel_init_err = true;
+                bazel_init_error = Some(err.to_string());
                 error!("failed to initialize Bazel context: {}", err);
                 Default::default()
             }
         };
 
         // Query for all targets in the current workspace, to use for label completion.
-        let targets = if config.args.enable_label_completions {
+        let targets = if config.args.enable_label_completions && bazel_init_error.is_none() {
             debug!("querying for all targets in the current workspace");
             match bazel_client.query_all_workspace_targets() {
                 Ok(targets) => {
@@ -110,7 +102,7 @@ impl Server {
                 }
                 Err(err) => {
                     error!("failed to query all workspace targets: {}", err);
-                    has_bazel_init_err = true;
+                    bazel_init_error = Some(err.to_string());
                     Default::default()
                 }
             }
@@ -123,10 +115,8 @@ impl Server {
             bazel_client.clone(),
             path_interner.clone(),
             bazel_cx.info.workspace.clone(),
-            bazel_cx.info.workspace_name,
             bazel_cx.info.output_base.join("external"),
             task_pool_sender.clone(),
-            bazel_cx.bzlmod_enabled,
         );
         let mut analysis = Analysis::new(
             Arc::new(loader),
@@ -183,11 +173,16 @@ impl Server {
             fetched_repos: Default::default(),
             is_fetching_repos: false,
             is_refreshing_all_workspace_targets: false,
-            bzlmod_enabled: bazel_cx.bzlmod_enabled,
         };
 
-        if has_bazel_init_err {
-            server.send_error_message(BAZEL_INIT_ERR_MESSAGE);
+        if let Some(error) = bazel_init_error {
+            server.send_error_message(&format!(
+                "Bazel support is limited. {}",
+                error
+                    .lines()
+                    .next()
+                    .unwrap_or("See the Starpls log for details.")
+            ));
         }
 
         Ok(server)
@@ -291,7 +286,6 @@ impl Server {
         let repos = mem::take(&mut self.pending_repos);
         let files = mem::take(&mut self.pending_files);
         let bazel_client = self.bazel_client.clone();
-        let bzlmod_enabled = self.bzlmod_enabled;
 
         self.is_fetching_repos = true;
         self.fetched_repos.extend(repos.clone());
@@ -306,11 +300,7 @@ impl Server {
 
             for repo in &repos {
                 debug!("fetching external repository \"@@{}\"", repo);
-                if let Err(err) = if bzlmod_enabled {
-                    bazel_client.fetch_repo(repo)
-                } else {
-                    bazel_client.null_query_external_repo_targets(repo)
-                } {
+                if let Err(err) = bazel_client.fetch_repo(repo) {
                     failed_repos.push(repo.clone());
                     error!(
                         "failed to fetch external repository \"@@{}\": {}",

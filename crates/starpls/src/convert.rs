@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::path::PathBuf;
 
 use anyhow::anyhow;
@@ -16,9 +17,17 @@ use starpls_syntax::TextSize;
 
 use crate::server::ServerSnapshot;
 
-pub(crate) fn path_buf_from_url(url: &lsp_types::Url) -> anyhow::Result<PathBuf> {
-    url.to_file_path()
-        .map_err(|_| anyhow!("url is not a file: {}", url))
+pub(crate) fn path_buf_from_url(url: &lsp_types::Uri) -> anyhow::Result<PathBuf> {
+    url::Url::parse(url.as_str())?
+        .to_file_path()
+        .map_err(|_| anyhow!("expected a file URI, got {}", url.as_str()))
+}
+
+pub(crate) fn uri_from_path(path: impl AsRef<Path>) -> anyhow::Result<lsp_types::Uri> {
+    let path = path.as_ref();
+    let url = url::Url::from_file_path(path)
+        .map_err(|_| anyhow!("expected an absolute path, got {}", path.display()))?;
+    Ok(url.as_str().parse()?)
 }
 
 pub(crate) fn lsp_diagnostic_from_native(

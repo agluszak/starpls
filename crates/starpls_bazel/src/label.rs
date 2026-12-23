@@ -24,7 +24,7 @@ pub struct Label<'a> {
 }
 
 impl<'a> Label<'a> {
-    pub fn parse(input: &'a str) -> ParseResult {
+    pub fn parse(input: &'a str) -> ParseResult<'a> {
         Parser {
             chars: input.chars(),
             pos: 0,
@@ -198,18 +198,21 @@ impl<'a, 'b> Parser<'a, 'b> {
             } else {
                 RepoKind::Apparent
             };
-            self.parse_repo_name()?;
+            self.parse_repo_name(&kind)?;
             kind
         } else {
             RepoKind::Current
         })
     }
 
-    fn parse_repo_name(&mut self) -> Result<(), ParseError> {
+    fn parse_repo_name(&mut self, kind: &RepoKind) -> Result<(), ParseError> {
         self.label.repo_start = self.pos;
         while let Some(c) = self.first() {
             match c {
                 'A'..='Z' | 'a'..='z' | '0'..='9' | '_' | '.' | '-' => {
+                    self.bump();
+                }
+                '+' if *kind == RepoKind::Canonical => {
                     self.bump();
                 }
                 '~' if self.pos > self.label.repo_start => {
@@ -448,6 +451,22 @@ mod tests {
     #[test]
     fn test_canonical() {
         check(
+            "@@rules_rust++crate+crates//:defs.bzl",
+            Canonical,
+            false,
+            "rules_rust++crate+crates",
+            "",
+            "defs.bzl",
+        );
+        check(
+            "@@+ext+repo//:file.bzl",
+            Canonical,
+            false,
+            "+ext+repo",
+            "",
+            "file.bzl",
+        );
+        check(
             "@@rules_python~0.26.0~python~python_3_10_x86_64-unknown-linux-gnu//:python_runtimes",
             Canonical,
             false,
@@ -468,7 +487,7 @@ mod tests {
     }
 
     #[test]
-    fn test_missing_slahes() {
+    fn test_missing_slashes() {
         check_err("@a:b", ParseError::InvalidRepo);
     }
 

@@ -97,7 +97,7 @@ impl<'a> Resolver<'a> {
     pub(crate) fn resolve_name(
         &'a self,
         name: &'a Name,
-    ) -> Option<(ExecutionScopeId, impl Iterator<Item = SymbolDef<'a>> + '_)> {
+    ) -> Option<(ExecutionScopeId, impl Iterator<Item = SymbolDef<'a>> + 'a)> {
         let mut defs = self
             .scopes_with_id()
             .filter_map(move |(scope_id, scope)| {
@@ -171,7 +171,6 @@ impl<'a> Resolver<'a> {
         }
         resolve_in_api_globals(globals.bzl_globals(self.db)).or_else(|| match api_context {
             APIContext::Module => resolve_in_api_globals(globals.bzlmod_globals(self.db)),
-            APIContext::Workspace => resolve_in_api_globals(globals.workspace_globals(self.db)),
             _ => None,
         })
     }
@@ -239,7 +238,6 @@ impl<'a> Resolver<'a> {
             add_builtins(builtin_globals.bzl_globals(self.db));
             match api_context {
                 APIContext::Module => add_builtins(builtin_globals.bzlmod_globals(self.db)),
-                APIContext::Workspace => add_builtins(builtin_globals.workspace_globals(self.db)),
                 _ => {}
             }
         }

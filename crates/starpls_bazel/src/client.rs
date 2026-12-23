@@ -1,23 +1,49 @@
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::str;
+use std::sync::Arc;
 
 use anyhow::anyhow;
 use anyhow::bail;
+use anyhow::Context;
 use parking_lot::RwLock;
-use serde_json::Deserializer;
-
-const DEFAULT_WORKSPACE_NAMES: &[&str] = &["__main__", "_main"];
 
 #[derive(Default)]
 pub struct BazelInfo {
     pub output_base: PathBuf,
-    pub release: String,
-    pub starlark_semantics: String,
     pub workspace: PathBuf,
-    pub workspace_name: Option<String>,
+}
+
+impl BazelInfo {
+    fn parse(output: &str) -> anyhow::Result<Self> {
+        let fields: HashMap<_, _> = output
+            .lines()
+            .filter_map(|line| line.split_once(": "))
+            .collect();
+        let field = |key| {
+            fields
+                .get(key)
+                .copied()
+                .ok_or_else(|| anyhow!("missing {key} in bazel info"))
+        };
+        let release = field("release")?;
+        if !release.starts_with("development")
+            && !release
+                .strip_prefix("release ")
+                .and_then(|version| version.split('.').next())
+                .and_then(|major| major.parse::<u32>().ok())
+                .is_some_and(|major| major >= 9)
+        {
+            bail!("Starpls requires Bazel 9 or newer, found {release}");
+        }
+        Ok(Self {
+            output_base: field("output_base")?.into(),
+            workspace: field("workspace")?.into(),
+        })
+    }
 }
 
 pub trait BazelClient: Send + Sync + 'static {
@@ -29,40 +55,65 @@ pub trait BazelClient: Send + Sync + 'static {
         from_repo: &str,
     ) -> anyhow::Result<Option<String>>;
     fn clear_repo_mappings(&self);
-    fn null_query_external_repo_targets(&self, repo: &str) -> anyhow::Result<()>;
     fn repo_mapping_keys(&self, from_repo: &str) -> anyhow::Result<Vec<String>>;
     fn query_all_workspace_targets(&self) -> anyhow::Result<Vec<String>>;
     fn fetch_repo(&self, repo: &str) -> anyhow::Result<()>;
-    fn dump_repo_mapping(&self, repo: &str) -> anyhow::Result<HashMap<String, String>>;
 }
 
+type RepoMapping = HashMap<String, String>;
+
+#[derive(Default)]
 pub struct BazelCLI {
-    executable: PathBuf,
-    repo_mappings: RwLock<HashMap<String, HashMap<String, String>>>,
+    executable: Option<PathBuf>,
+    repo_mappings: RwLock<HashMap<String, Arc<RepoMapping>>>,
 }
 
 impl BazelCLI {
     pub fn new(executable: impl AsRef<Path>) -> Self {
         Self {
-            executable: executable.as_ref().to_path_buf(),
+            executable: Some(executable.as_ref().to_owned()),
             ..Default::default()
         }
     }
 
-    fn run_command<I, S>(&self, args: I) -> anyhow::Result<Vec<u8>>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<std::ffi::OsStr>,
-    {
-        let output = Command::new(&self.executable).args(args).output()?;
+    fn run_command<const N: usize>(&self, args: [&str; N]) -> anyhow::Result<Vec<u8>> {
+        let executable = self
+            .executable
+            .as_deref()
+            .unwrap_or_else(|| Path::new("bazel"));
+        let output = match Command::new(executable).args(args).output() {
+            Err(err) if self.executable.is_none() && err.kind() == ErrorKind::NotFound => {
+                Command::new("bazelisk")
+                    .args(args)
+                    .output()
+                    .context("could not launch bazel or bazelisk")?
+            }
+            result => {
+                result.with_context(|| format!("could not launch {}", executable.display()))?
+            }
+        };
         if !output.status.success() {
             bail!(
-                "failed to run Bazel command with exit status {}, stderr={:?}",
+                "bazel {} failed ({}): {}",
+                args.join(" "),
                 output.status,
-                str::from_utf8(&output.stderr)?,
+                String::from_utf8_lossy(&output.stderr)
             );
         }
         Ok(output.stdout)
+    }
+
+    fn repo_mapping(&self, repo: &str) -> anyhow::Result<Arc<RepoMapping>> {
+        if let Some(mapping) = self.repo_mappings.read().get(repo) {
+            return Ok(mapping.clone());
+        }
+        // Keep the lock free while Bazel runs. A failed fetch must be retryable.
+        let output = self.run_command(["mod", "dump_repo_mapping", repo])?;
+        let mapping = Arc::new(serde_json::from_slice::<RepoMapping>(&output)?);
+        self.repo_mappings
+            .write()
+            .insert(repo.to_owned(), mapping.clone());
+        Ok(mapping)
     }
 }
 
@@ -72,59 +123,8 @@ impl BazelClient for BazelCLI {
     }
 
     fn info(&self) -> anyhow::Result<BazelInfo> {
-        let output = self.run_command([
-            "info",
-            "execution_root",
-            "output_base",
-            "release",
-            "starlark-semantics",
-            "workspace",
-        ])?;
-
-        let output = str::from_utf8(&output)?;
-        let mut output_base = None;
-        let mut release = None;
-        let mut starlark_semantics = None;
-        let mut workspace = None;
-        let mut workspace_name = None;
-        for line in output.lines() {
-            let (key, value) = match line.split_once(": ") {
-                Some(pair) => pair,
-                None => continue,
-            };
-            match key {
-                "execution_root" => {
-                    // Taken from https://github.com/cameron-martin/bazel-lsp/blob/92644f21aca7cfbba332c67ac1aa9cf43765e021/src/workspace.rs#L24.
-                    workspace_name = PathBuf::from(value).file_name().and_then(|file_name| {
-                        match file_name.to_string_lossy().to_string() {
-                            name if DEFAULT_WORKSPACE_NAMES.contains(&name.as_str()) => None,
-                            name => Some(name),
-                        }
-                    });
-                }
-                "output_base" => output_base = Some(value),
-                "release" => release = Some(value),
-                "starlark-semantics" => starlark_semantics = Some(value),
-                "workspace" => workspace = Some(value),
-                _ => {}
-            }
-        }
-
-        Ok(BazelInfo {
-            output_base: output_base
-                .ok_or_else(|| anyhow!("failed to determine output_base from `bazel info`"))?
-                .into(),
-            release: release
-                .ok_or_else(|| anyhow!("failed to determine release from `bazel info`"))?
-                .into(),
-            starlark_semantics: starlark_semantics
-                .ok_or_else(|| anyhow!("failed to determine starlark-semantics from `bazel info`"))?
-                .into(),
-            workspace: workspace
-                .ok_or_else(|| anyhow!("failed to determine workspace from `bazel info`"))?
-                .into(),
-            workspace_name,
-        })
+        let output = self.run_command(["info", "output_base", "release", "workspace"])?;
+        BazelInfo::parse(str::from_utf8(&output)?)
     }
 
     fn resolve_repo_from_mapping(
@@ -132,76 +132,45 @@ impl BazelClient for BazelCLI {
         apparent_repo: &str,
         from_repo: &str,
     ) -> anyhow::Result<Option<String>> {
-        // First, check if we've already fetched the repo mapping for the repository specified by `from_repo`.
-        let mappings = self.repo_mappings.read();
-        if let Some(mapping) = mappings.get(from_repo) {
-            return Ok(mapping.get(apparent_repo).cloned());
-        }
-        drop(mappings);
-
-        // Otherwise, fetch the repo mapping and cache it. For now, we always cache the result, even if the call failed.
-        let mapping = self.dump_repo_mapping(from_repo).unwrap_or_default();
-        let canonical_repo = mapping.get(apparent_repo).cloned();
-        self.repo_mappings
-            .write()
-            .insert(from_repo.to_string(), mapping);
-        Ok(canonical_repo)
+        Ok(self.repo_mapping(from_repo)?.get(apparent_repo).cloned())
     }
 
     fn clear_repo_mappings(&self) {
         self.repo_mappings.write().clear();
     }
 
-    fn null_query_external_repo_targets(&self, repo: &str) -> anyhow::Result<()> {
-        self.run_command(["query", "--keep_going", &format!("@@{}//...", repo)])?;
-        Ok(())
-    }
-
     fn repo_mapping_keys(&self, from_repo: &str) -> anyhow::Result<Vec<String>> {
-        let mappings = self.repo_mappings.read();
-        if let Some(mapping) = mappings.get(from_repo) {
-            return Ok(mapping.keys().cloned().collect());
-        }
-        drop(mappings);
-
-        // Otherwise, fetch the repo mapping and cache it. For now, we always cache the result, even if the call failed.
-        let mapping = self.dump_repo_mapping(from_repo).unwrap_or_default();
-        let keys = mapping.keys().cloned().collect();
-        self.repo_mappings
-            .write()
-            .insert(from_repo.to_string(), mapping);
-        Ok(keys)
+        Ok(self
+            .repo_mapping(from_repo)?
+            .keys()
+            .filter(|name| !name.is_empty())
+            .cloned()
+            .collect())
     }
 
     fn query_all_workspace_targets(&self) -> anyhow::Result<Vec<String>> {
         let output = self.run_command(["query", "kind('.* rule', ...)"])?;
-        let targets = str::from_utf8(&output)?
+        Ok(str::from_utf8(&output)?
             .lines()
-            .map(|line| line.to_string())
-            .collect();
-        Ok(targets)
+            .map(str::to_owned)
+            .collect())
     }
 
     fn fetch_repo(&self, repo: &str) -> anyhow::Result<()> {
-        self.run_command(["fetch", "--repo", &format!("@@{}", repo)])?;
+        self.run_command(["fetch", "--repo", &format!("@@{repo}")])?;
         Ok(())
-    }
-
-    fn dump_repo_mapping(&self, repo: &str) -> anyhow::Result<HashMap<String, String>> {
-        let output = self.run_command(["mod", "--enable_bzlmod", "dump_repo_mapping", repo])?;
-        let json = String::from_utf8(output)?;
-        let mut mappings = Deserializer::from_str(&json).into_iter::<HashMap<String, String>>();
-        Ok(mappings
-            .next()
-            .ok_or_else(|| anyhow!("missing repo mapping for repository: {:?}", repo))??)
     }
 }
 
-impl Default for BazelCLI {
-    fn default() -> Self {
-        Self {
-            executable: "bazel".into(),
-            repo_mappings: Default::default(),
-        }
-    }
+#[test]
+fn bazel_version_floor() {
+    let parse = |release| {
+        BazelInfo::parse(&format!(
+            "workspace: /src\noutput_base: /tmp/out\nrelease: {release}\n"
+        ))
+    };
+    assert!(parse("release 8.5.0").is_err());
+    assert!(parse("release 9.4.0").is_ok());
+    assert!(parse("release 10.0.0rc4").is_ok());
+    assert!(parse("development version").is_ok());
 }

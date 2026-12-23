@@ -2,7 +2,6 @@ use clap::Parser;
 use clap::Subcommand;
 
 mod update_parser_test_data;
-mod util;
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
