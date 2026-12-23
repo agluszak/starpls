@@ -22,9 +22,9 @@ jobs:
             platform: linux-amd64
           - runner: ubuntu-24.04-arm
             platform: linux-aarch64
-          - runner: macos-15-intel
+          - runner: macos-26-intel
             platform: darwin-amd64
-          - runner: macos-15
+          - runner: macos-26
             platform: darwin-arm64
           - runner: windows-2025
             platform: windows-amd64

@@ -3,11 +3,29 @@ module(
     bazel_compatibility = [">=9.0.0"],
 )
 
-bazel_dep(name = "hermetic_cc_toolchain", version = "4.3.0")
 bazel_dep(name = "rules_rust", version = "0.76.2")
+bazel_dep(name = "toolchains_llvm_bootstrapped", version = "0.5.9")
 
-zig = use_extension("@hermetic_cc_toolchain//toolchain:ext.bzl", "toolchains")
-use_repo(zig, "zig_sdk")
+llvm = use_extension("@toolchains_llvm_bootstrapped//extensions:toolchain.bzl", "toolchain")
+llvm.exec(
+    arch = "x86_64",
+    os = "linux",
+)
+llvm.exec(
+    arch = "aarch64",
+    os = "linux",
+)
+llvm.target(
+    arch = "x86_64",
+    os = "linux",
+)
+llvm.target(
+    arch = "aarch64",
+    os = "linux",
+)
+use_repo(llvm, "llvm_toolchains")
+
+register_toolchains("@llvm_toolchains//:all")
 
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
 rust.toolchain(

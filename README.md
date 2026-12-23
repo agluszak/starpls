@@ -136,7 +136,8 @@ my_rule(
 [Bazelisk](https://github.com/bazelbuild/bazelisk) reads the Bazel pin from
 `.bazelversion`. Bazel fetches Rust and the dependencies declared in
 `MODULE.bazel`. The protobuf generator is built from Rust sources. Linux builds
-use the Zig toolchain. macOS and Windows builds use the platform linker and SDK.
+use a pinned LLVM toolchain targeting glibc 2.28. macOS and Windows builds use
+the platform linker and SDK.
 
 ```sh
 bazelisk test //...
