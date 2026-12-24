@@ -245,7 +245,12 @@ impl BazelClient for BazelCLI {
     }
 
     fn query_all_workspace_targets(&self) -> anyhow::Result<Vec<String>> {
-        let output = self.run_command(["query", "kind('.* rule', ...)"])?;
+        let output = self.run_command([
+            "query",
+            "--noshow_progress",
+            "--order_output=no",
+            "kind('.* rule', //...)",
+        ])?;
         Ok(str::from_utf8(&output)?
             .lines()
             .map(str::to_owned)

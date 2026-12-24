@@ -43,12 +43,6 @@ pub(crate) struct FetchExternalRepoRequest {
 }
 
 #[derive(Debug)]
-pub(crate) enum RefreshAllWorkspaceTargetsProgress {
-    Begin,
-    End(Option<Vec<String>>),
-}
-
-#[derive(Debug)]
 pub(crate) enum Task {
     Indexed(std::sync::Weak<()>, crate::workspace::Entries),
     MappingReady,
@@ -65,7 +59,7 @@ pub(crate) enum Task {
     /// A request to fetch an external repository.
     FetchExternalRepoRequest(FetchExternalRepoRequest),
     /// Events from refreshing targets for the current workspace.
-    RefreshAllWorkspaceTargets(RefreshAllWorkspaceTargetsProgress),
+    WorkspaceTargets(Option<Vec<String>>),
 }
 
 #[derive(Debug)]
@@ -267,7 +261,7 @@ impl Server {
             .on::<lsp_types::request::Completion>(requests::completion)
             .on::<lsp_types::request::DocumentSymbolRequest>(requests::document_symbols)
             .on::<lsp_types::request::GotoDefinition>(requests::goto_definition)
-            .on::<lsp_types::request::GotoDeclaration>(requests::goto_declaration)
+            .on::<lsp_types::request::GotoDeclaration>(requests::goto_definition)
             .on::<lsp_types::request::HoverRequest>(requests::hover)
             .on::<lsp_types::request::References>(requests::find_references)
             .on::<lsp_types::request::SignatureHelpRequest>(requests::signature_help)
@@ -322,7 +316,11 @@ impl Server {
                         workspace.update(path, entry, &mut self.analysis);
                     }
                 }
+                let first_scan = !workspace.ready;
                 workspace.ready = true;
+                if first_scan {
+                    self.refresh_all_workspace_targets();
+                }
                 self.resume_requests();
             }
             Task::MappingReady => {
@@ -409,42 +407,31 @@ impl Server {
                     self.pending_files.insert(file_id);
                 }
             }
-            Task::RefreshAllWorkspaceTargets(progress) => {
-                let token = "RefreshAllWorkspaceTargets";
-                let work_done = match progress {
-                    RefreshAllWorkspaceTargetsProgress::Begin => {
-                        self.send_request::<lsp_types::request::WorkDoneProgressCreate>(
-                            WorkDoneProgressCreateParams {
-                                token: lsp_types::NumberOrString::String(token.to_string()),
-                            },
-                        );
-
-                        lsp_types::WorkDoneProgress::Begin(lsp_types::WorkDoneProgressBegin {
-                            title: "Refreshing all workspace targets".to_string(),
-                            ..Default::default()
-                        })
-                    }
-                    RefreshAllWorkspaceTargetsProgress::End(targets) => {
-                        self.is_refreshing_all_workspace_targets = false;
-                        if let Some(targets) = targets {
-                            self.analysis.set_all_workspace_targets(targets);
-                            for file in self.workspace.files.values() {
-                                self.analysis.update_targets(&[], &file.targets);
-                            }
+            Task::WorkspaceTargets(targets) => {
+                use crate::server::TargetQuery;
+                if std::mem::take(&mut self.target_query) == TargetQuery::Invalidated {
+                    // Coalesce all edits during a query and discard its stale result.
+                    self.refresh_all_workspace_targets();
+                } else if let Some(targets) = targets {
+                    self.analysis.set_all_workspace_targets(targets);
+                    // The disk query can finish after an unsaved rename. Remove
+                    // the disk version of each open BUILD before overlaying the editor.
+                    let docs = self.document_manager.read();
+                    for id in docs.open_files() {
+                        let path = docs.lookup_by_file_id(id);
+                        if crate::workspace::is_build(&path)
+                            && self.workspace.files.contains_key(&path)
+                            && let Ok(text) = std::fs::read_to_string(&path)
+                            && let Some(disk) =
+                                crate::workspace::summarize(&self.workspace.root, &path, &text)
+                        {
+                            self.analysis.update_targets(&disk.targets, &[]);
                         }
-
-                        lsp_types::WorkDoneProgress::End(lsp_types::WorkDoneProgressEnd {
-                            message: None,
-                        })
                     }
-                };
-
-                self.send_notification::<lsp_types::notification::Progress>(
-                    lsp_types::ProgressParams {
-                        token: lsp_types::NumberOrString::String(token.to_string()),
-                        value: lsp_types::ProgressParamsValue::WorkDone(work_done),
-                    },
-                );
+                    for file in self.workspace.files.values() {
+                        self.analysis.update_targets(&[], &file.targets);
+                    }
+                }
             }
         }
     }

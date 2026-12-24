@@ -25,7 +25,6 @@ use starpls_common::FileInfo;
 use starpls_ide::Analysis;
 use starpls_ide::AnalysisSnapshot;
 use starpls_ide::Change;
-use starpls_ide::InferenceOptions;
 
 use crate::bazel::BazelContext;
 use crate::config::ServerConfig;
@@ -36,10 +35,17 @@ use crate::document::DocumentChangeKind;
 use crate::document::DocumentManager;
 use crate::document::PathInterner;
 use crate::event_loop::FetchExternalReposProgress;
-use crate::event_loop::RefreshAllWorkspaceTargetsProgress;
 use crate::event_loop::Task;
 use crate::task_pool::TaskPool;
 use crate::task_pool::TaskPoolHandle;
+
+#[derive(Default, PartialEq, Eq)]
+pub(crate) enum TargetQuery {
+    #[default]
+    Idle,
+    Running,
+    Invalidated,
+}
 
 pub(crate) struct Server {
     pub(crate) scan_token: Arc<()>,
@@ -61,7 +67,7 @@ pub(crate) struct Server {
     pub(crate) force_analysis_for_files: FxHashSet<FileId>,
     pub(crate) fetched_repos: FxHashSet<String>,
     pub(crate) fetching_files: FxHashSet<FileId>,
-    pub(crate) is_refreshing_all_workspace_targets: bool,
+    pub(crate) target_query: TargetQuery,
 }
 
 pub(crate) struct ServerSnapshot {
@@ -113,14 +119,7 @@ impl Server {
             bazel_cx.info.output_base.join("external"),
             task_pool_sender.clone(),
         );
-        let mut analysis = Analysis::new(
-            Arc::new(loader),
-            InferenceOptions {
-                infer_ctx_attributes: config.args.inference_options.infer_ctx_attributes,
-                use_code_flow_analysis: config.args.inference_options.use_code_flow_analysis,
-                ..Default::default()
-            },
-        );
+        let mut analysis = Analysis::new(Arc::new(loader), Default::default());
 
         let mut workspace = crate::workspace::Workspace::new(bazel_cx.info.workspace.clone());
         workspace.set_rules(&bazel_cx.rules);
@@ -172,7 +171,7 @@ impl Server {
             force_analysis_for_files: Default::default(),
             fetched_repos: Default::default(),
             fetching_files: Default::default(),
-            is_refreshing_all_workspace_targets: false,
+            target_query: TargetQuery::Idle,
         };
 
         if let Some(error) = bazel_init_error {
@@ -187,7 +186,6 @@ impl Server {
 
         if !server.workspace.root.as_os_str().is_empty() {
             server.rescan();
-            server.refresh_all_workspace_targets();
         } else {
             Arc::make_mut(&mut server.workspace).ready = true;
         }
@@ -353,33 +351,23 @@ impl Server {
     }
 
     pub(crate) fn refresh_all_workspace_targets(&mut self) {
-        if self.is_refreshing_all_workspace_targets || !self.config.args.enable_label_completions {
+        if self.workspace.root.as_os_str().is_empty() {
             return;
         }
-
-        let bazel_client = self.bazel_client.clone();
-
-        self.is_refreshing_all_workspace_targets = true;
-        self.task_pool_handle.spawn_with_sender(move |sender| {
-            sender
-                .send(Task::RefreshAllWorkspaceTargets(
-                    RefreshAllWorkspaceTargetsProgress::Begin,
-                ))
-                .unwrap();
-
-            let targets = match bazel_client.query_all_workspace_targets() {
-                Ok(targets) => Some(targets),
-                Err(err) => {
-                    error!("failed to query all workspace targets: {}", err);
-                    None
-                }
-            };
-
-            sender
-                .send(Task::RefreshAllWorkspaceTargets(
-                    RefreshAllWorkspaceTargetsProgress::End(targets),
-                ))
-                .unwrap();
+        if self.target_query != TargetQuery::Idle {
+            self.target_query = TargetQuery::Invalidated;
+            return;
+        }
+        let client = self.bazel_client.clone();
+        self.target_query = TargetQuery::Running;
+        self.task_pool_handle.spawn(move || {
+            let targets = client
+                .query_all_workspace_targets()
+                .map_err(|err| {
+                    error!("failed to query workspace targets: {err}");
+                })
+                .ok();
+            Task::WorkspaceTargets(targets)
         });
     }
 }

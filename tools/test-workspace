@@ -80,6 +80,81 @@ class Client:
         assert any(location["uri"].endswith(suffix) for location in result), result
 
 
+def check_defaults(client):
+    root = client.root
+    client.open("usage.bzl", 'load(":public.bzl", "renamed")\nx = renamed()\n')
+    client.jump(1, 6, "/original.bzl")
+    client.jump(0, 23, "/original.bzl")
+
+    client.open("loop.bzl", 'load(":cycle_a.bzl", "alias")\nx = alias\n')
+    cycle = client.at("definition", 1, 5)
+    assert len(cycle) == 1 and "cycle_" in cycle[0]["uri"], cycle
+
+    rule = """def _impl(ctx):
+    ctx.files.sources
+    ctx.file.config
+    ctx.executable.tool
+    ctx.outputs.results
+    ctx.attr.count
+
+demo = rule(implementation = _impl, attrs = {
+    "sources": attr.label_list(),
+    "config": attr.label(allow_single_file = True),
+    "tool": attr.label(executable = True, cfg = "exec"),
+    "results": attr.output_list(),
+    "count": attr.int(),
+})
+"""
+    client.open("context.bzl", rule)
+    for line, expected, ty in [
+        (1, "sources", "list[File]"),
+        (2, "config", "File"),
+        (3, "tool", "File"),
+        (4, "results", "list[File]"),
+        (5, "count", "int"),
+    ]:
+        column = rule.splitlines()[line].rindex(".") + 1
+        hover = client.at("hover", line, column + 1)
+        assert ty in str(hover), (line, hover)
+        items = client.at("completion", line, column)
+        labels = {item["label"] for item in items}
+        assert expected in labels, (line, labels)
+        if line != 5:
+            assert "count" not in labels
+    client.open(
+        "flow.bzl",
+        'def f(cond):\n    value = "text" if cond else None\n    if value == None:\n        return None\n    return value\n',
+    )
+    hover = str(client.at("hover", 4, 12))
+    assert "string" in hover and "None" not in hover, hover
+
+    macro = root / "rules.bzl"
+    client.open("rules.bzl")
+    macro_doc = client.doc
+    client.open("labels.bzl", 'x = "//sub:"\n')
+    for target in ("generated_one", "generated_two"):
+        if target == "generated_two":
+            macro.write_text(macro.read_text().replace("generated_one", target))
+            client.send(
+                "textDocument/didChange",
+                dict(
+                    textDocument=dict(**macro_doc, version=2),
+                    contentChanges=[dict(text=macro.read_text())],
+                ),
+            )
+            client.send("textDocument/didSave", dict(textDocument=macro_doc))
+        deadline = time.monotonic() + 15
+        while True:
+            items = client.at("completion", 0, 11) or []
+            labels = {item["label"] for item in items}
+            if target in labels:
+                break
+            assert time.monotonic() < deadline, (target, labels)
+            time.sleep(0.1)
+        if target == "generated_two":
+            assert "generated_one" not in labels
+
+
 def exercise(client):
     root = client.root
     client.request("initialize", rootUri=root.as_uri(), capabilities={})
@@ -130,6 +205,7 @@ def exercise(client):
         while ("added_symbol" in str(client.at("completion", 0, 12))) != exists:
             assert time.monotonic() < deadline, "stale index"
             time.sleep(0.05)
+    check_defaults(client)
     client.request("shutdown")
     client.send("exit", {})
 
@@ -152,6 +228,24 @@ def main(root):
     (root / "BUILD.bazel").write_text(
         'exports_files(["ext.bzl"])\nfilegroup(name="example", srcs=["main.bzl"])\n'
     )
+    (root / "rules.bzl").write_text(
+        'def generate():\n    native.filegroup(name="generated_one")\n'
+    )
+    (root / "original.bzl").write_text("def original():\n    return 42\n")
+    (root / "middle.bzl").write_text(
+        'load(":original.bzl", _original = "original")\nforwarded = _original\n'
+    )
+    (root / "public.bzl").write_text(
+        'load(":middle.bzl", _forwarded = "forwarded")\nrenamed = _forwarded\n'
+    )
+    (root / "sub").mkdir()
+    (root / "sub/BUILD.bazel").write_text(
+        'load("//:rules.bzl", "generate")\ngenerate()\n'
+    )
+    for a, b in (("a", "b"), ("b", "a")):
+        (root / f"cycle_{a}.bzl").write_text(
+            f'load(":cycle_{b}.bzl", _alias = "alias")\nalias = _alias\n'
+        )
     env = os.environ.copy()
     env.pop("USE_BAZEL_VERSION", None)
 

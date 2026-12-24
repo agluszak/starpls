@@ -46,30 +46,20 @@ pub(crate) fn did_save_text_document(
     params: lsp_types::DidSaveTextDocumentParams,
 ) -> anyhow::Result<()> {
     let path = convert::path_buf_from_url(&params.text_document.uri)?;
-    if !supports_watching(server)
-        || matches!(
-            path.file_name().and_then(|s| s.to_str()),
-            Some(".bazelignore" | "REPO.bazel")
-        )
-    {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let exclusions = matches!(name, ".bazelignore" | "REPO.bazel");
+    let module = name == "MODULE.bazel" || name.ends_with(".MODULE.bazel");
+    if !supports_watching(server) || exclusions {
         server.rescan();
     }
-    if server
-        .document_manager
-        .read()
-        .lookup_by_path_buf(&path)
-        .is_some()
-    {
-        match path.file_name().and_then(|file_name| file_name.to_str()) {
-            Some("MODULE.bazel") => {}
-            Some(file_name) if file_name.ends_with(".MODULE.bazel") => {}
-            Some("BUILD" | "BUILD.bazel") => {
-                server.refresh_all_workspace_targets();
-                return Ok(());
-            }
-            _ => return Ok(()),
-        }
+    if module {
         invalidate_modules(server);
+    }
+    if module || exclusions || crate::workspace::is_source(&path) {
+        server.refresh_all_workspace_targets();
     }
     Ok(())
 }
@@ -123,6 +113,7 @@ pub(crate) fn watched_files(
     use crate::document::DocumentSource;
     use crate::workspace;
     let mut rescan = !server.workspace.ready;
+    let mut sources = false;
     let mut modules = false;
     let mut stale = vec![];
     for change in params.changes {
@@ -160,6 +151,7 @@ pub(crate) fn watched_files(
         {
             modules = true;
         } else if workspace::is_source(&path) {
+            sources = true;
             let workspace = std::sync::Arc::make_mut(&mut server.workspace);
             if change.typ == lsp_types::FileChangeType::DELETED {
                 workspace.remove(&path, &mut server.analysis);
@@ -181,6 +173,9 @@ pub(crate) fn watched_files(
     }
     if modules {
         invalidate_modules(server);
+    }
+    if modules || sources || rescan {
+        server.refresh_all_workspace_targets();
     }
     Ok(())
 }

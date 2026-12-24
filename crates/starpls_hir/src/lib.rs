@@ -29,7 +29,6 @@ use typeck::intrinsics::IntrinsicFunction;
 use typeck::resolve_type_ref;
 use typeck::with_tcx;
 use typeck::Field;
-use typeck::FieldInner;
 use typeck::Macro;
 use typeck::Provider;
 use typeck::Rule;
@@ -390,28 +389,7 @@ impl Type {
             None => return Vec::new(),
         };
 
-        let mut fields = fields
-            .map(|(name, ty)| (name, ty.into()))
-            .collect::<Vec<_>>();
-
-        // TODO(withered-magic): This ideally should be handled in `Ty::fields()` instead.
-        if let TyKind::Struct(Some(typeck::Struct::RuleAttributes { rule_kind, attrs })) =
-            self.ty.kind()
-        {
-            fields.extend(attrs.attrs.iter().filter_map(|(name, attr)| {
-                attr.as_ref().map(|attr| {
-                    (
-                        Field(FieldInner::StructField {
-                            name: name.clone(),
-                            doc: attr.doc.as_ref().map(|doc| doc.value(db).to_string()),
-                        }),
-                        attr.resolved_ty(rule_kind).into(),
-                    )
-                })
-            }));
-        }
-
-        fields
+        fields.map(|(name, ty)| (name, ty.into())).collect()
     }
 
     pub fn provider_fields_source(&self, db: &dyn Db) -> Option<InFile<ast::DictExpr>> {
@@ -712,7 +690,7 @@ pub(crate) enum ParamInner {
 }
 
 /// An item in a load statement.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LoadItem {
     id: InFile<LoadItemId>,
 }

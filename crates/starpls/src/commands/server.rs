@@ -10,7 +10,6 @@ use lsp_types::SignatureHelpOptions;
 use lsp_types::TextDocumentSyncCapability;
 use lsp_types::TextDocumentSyncKind;
 
-use crate::commands::InferenceOptions;
 use crate::event_loop;
 use crate::get_version;
 use crate::make_trigger_characters;
@@ -25,36 +24,17 @@ pub(crate) struct ServerCommand {
     #[clap(long = "bazel_path")]
     pub(crate) bazel_path: Option<String>,
 
-    /// Supplement literal BUILD targets with a background Bazel query for generated targets.
-    #[clap(
-        long = "experimental_enable_label_completions",
-        default_value_t = false
-    )]
-    pub(crate) enable_label_completions: bool,
-
-    #[clap(
-        long = "experimental_goto_definition_skip_re_exports",
-        default_value_t = false
-    )]
-    pub(crate) goto_definition_skip_re_exports: bool,
-
     /// After receiving an edit event, the amount of time in milliseconds
     /// the server will wait for additional events before running analysis
     #[clap(long = "analysis_debounce_interval", default_value_t = DEFAULT_DEBOUNCE_MS)]
     pub(crate) analysis_debounce_interval: u64,
-
-    #[command(flatten)]
-    pub(crate) inference_options: InferenceOptions,
 }
 
 impl Default for ServerCommand {
     fn default() -> Self {
         Self {
             bazel_path: None,
-            enable_label_completions: false,
-            goto_definition_skip_re_exports: false,
             analysis_debounce_interval: DEFAULT_DEBOUNCE_MS,
-            inference_options: InferenceOptions::default(),
         }
     }
 }

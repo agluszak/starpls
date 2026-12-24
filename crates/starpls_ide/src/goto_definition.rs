@@ -23,15 +23,10 @@ struct GotoDefinitionHandler<'a> {
     sema: Semantics<'a>,
     file: File,
     token: SyntaxToken,
-    skip_re_exports: bool,
 }
 
 impl<'a> GotoDefinitionHandler<'a> {
-    fn new(
-        db: &'a Database,
-        FilePosition { file_id, pos }: FilePosition,
-        skip_re_exports: bool,
-    ) -> Option<Self> {
+    fn new(db: &'a Database, FilePosition { file_id, pos }: FilePosition) -> Option<Self> {
         let sema = Semantics::new(db);
         let file = db.get_file(file_id)?;
         let parse = sema.parse(file);
@@ -42,12 +37,7 @@ impl<'a> GotoDefinitionHandler<'a> {
             _ => 1,
         })?;
 
-        Some(Self {
-            sema,
-            file,
-            token,
-            skip_re_exports,
-        })
+        Some(Self { sema, file, token })
     }
 
     fn handle_goto_definition(&self) -> Option<Vec<LocationLink>> {
@@ -55,7 +45,7 @@ impl<'a> GotoDefinitionHandler<'a> {
 
         match_ast! {
             match parent {
-                ast::NameRef(name_ref) => self.handle_name_ref(name_ref, self.skip_re_exports),
+                ast::NameRef(name_ref) => self.handle_name_ref(name_ref),
                 ast::Name(name) => {
                     let parent = name.syntax().parent()?;
                     match_ast! {
@@ -67,18 +57,14 @@ impl<'a> GotoDefinitionHandler<'a> {
                     }
                 },
                 ast::LoadModule(load_module) => self.handle_load_module(load_module),
-                ast::LoadItem(load_item) => self.handle_load_item(load_item, self.skip_re_exports),
+                ast::LoadItem(load_item) => self.handle_load_item(load_item),
                 ast::LiteralExpr(lit) => self.handle_literal_expr(lit),
                 _ => None
             }
         }
     }
 
-    fn handle_name_ref(
-        &self,
-        name_ref: ast::NameRef,
-        skip_re_exports: bool,
-    ) -> Option<Vec<LocationLink>> {
+    fn handle_name_ref(&self, name_ref: ast::NameRef) -> Option<Vec<LocationLink>> {
         let name = Name::from_ast_name_ref(name_ref.clone());
         let scope = self.sema.scope_for_expr(
             self.file,
@@ -89,14 +75,7 @@ impl<'a> GotoDefinitionHandler<'a> {
                 .resolve_name(&name)
                 .into_iter()
                 .flat_map(|def| match def {
-                    ScopeDef::LoadItem(load_item) => {
-                        if skip_re_exports {
-                            self.try_resolve_re_export(&load_item)
-                        } else {
-                            let def = self.sema.def_for_load_item(&load_item)?;
-                            self.def_to_location_link(def)
-                        }
-                    }
+                    ScopeDef::LoadItem(load_item) => self.try_resolve_re_export(&load_item),
                     _ => self.def_to_location_link(def),
                 })
                 .collect(),
@@ -108,10 +87,19 @@ impl<'a> GotoDefinitionHandler<'a> {
     // might need to issue multiple "Go to Definition" commands to get to
     // the actual definition of a re-exported symbol.
     fn try_resolve_re_export(&self, load_item: &LoadItem) -> Option<LocationLink> {
-        let def = self.sema.def_for_load_item(load_item)?;
-        self.try_resolve_assign_from_load_item(&def)
-            .and_then(|load_item| self.try_resolve_re_export(&load_item))
-            .or_else(|| self.def_to_location_link(def))
+        let mut seen = std::collections::HashSet::new();
+        let mut current = load_item.clone();
+        let mut fallback = None;
+        while seen.insert(current.clone()) {
+            let Some(def) = self.sema.def_for_load_item(&current) else {
+                break;
+            };
+            let next = self.try_resolve_assign_from_load_item(&def);
+            fallback = self.def_to_location_link(def).or(fallback);
+            let Some(next) = next else { break };
+            current = next;
+        }
+        fallback
     }
 
     fn try_resolve_assign_from_load_item(&self, def: &ScopeDef) -> Option<LoadItem> {
@@ -220,19 +208,9 @@ impl<'a> GotoDefinitionHandler<'a> {
         }])
     }
 
-    fn handle_load_item(
-        &self,
-        load_item: ast::LoadItem,
-        skip_re_exports: bool,
-    ) -> Option<Vec<LocationLink>> {
+    fn handle_load_item(&self, load_item: ast::LoadItem) -> Option<Vec<LocationLink>> {
         let load_item = self.sema.resolve_load_item(self.file, &load_item)?;
-        if skip_re_exports {
-            self.try_resolve_re_export(&load_item)
-        } else {
-            let def = self.sema.def_for_load_item(&load_item)?;
-            self.def_to_location_link(def)
-        }
-        .map(|loc| vec![loc])
+        self.try_resolve_re_export(&load_item).map(|loc| vec![loc])
     }
 
     fn module_link(&self, lit: &ast::LiteralExpr, value: &str) -> Option<Vec<LocationLink>> {
@@ -451,12 +429,8 @@ impl<'a> GotoDefinitionHandler<'a> {
     }
 }
 
-pub(crate) fn goto_definition(
-    db: &Database,
-    pos: FilePosition,
-    skip_re_exports: bool,
-) -> Option<Vec<LocationLink>> {
-    GotoDefinitionHandler::new(db, pos, skip_re_exports)?.handle_goto_definition()
+pub(crate) fn goto_definition(db: &Database, pos: FilePosition) -> Option<Vec<LocationLink>> {
+    GotoDefinitionHandler::new(db, pos)?.handle_goto_definition()
 }
 
 #[cfg(test)]
@@ -472,14 +446,10 @@ mod tests {
 
     fn check_goto_definition(fixture: &str) {
         let (analysis, fixture) = Analysis::from_single_file_fixture(fixture);
-        check_goto_definition_from_fixture(analysis, fixture, false);
+        check_goto_definition_from_fixture(analysis, fixture);
     }
 
-    fn check_goto_definition_from_fixture(
-        analysis: Analysis,
-        fixture: Fixture,
-        skip_re_exports: bool,
-    ) {
+    fn check_goto_definition_from_fixture(analysis: Analysis, fixture: Fixture) {
         let actual = analysis
             .snapshot()
             .goto_definition(
@@ -487,7 +457,6 @@ mod tests {
                     .cursor_pos
                     .map(|(file_id, pos)| FilePosition { file_id, pos })
                     .unwrap(),
-                skip_re_exports,
             )
             .unwrap()
             .unwrap()
@@ -648,7 +617,7 @@ f$0oo()
 "#,
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
-        check_goto_definition_from_fixture(analysis, fixture, false);
+        check_goto_definition_from_fixture(analysis, fixture);
     }
 
     #[test]
@@ -682,7 +651,7 @@ f$0oo
 "#,
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
-        check_goto_definition_from_fixture(analysis, fixture, true);
+        check_goto_definition_from_fixture(analysis, fixture);
     }
 
     #[test]
@@ -714,7 +683,7 @@ load("//:bar.bzl", "f$0oo")
 "#,
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
-        check_goto_definition_from_fixture(analysis, fixture, true);
+        check_goto_definition_from_fixture(analysis, fixture);
     }
 
     #[test]
@@ -748,7 +717,7 @@ f$0oo
 "#,
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
-        check_goto_definition_from_fixture(analysis, fixture, true);
+        check_goto_definition_from_fixture(analysis, fixture);
     }
 
     #[test]
@@ -775,7 +744,7 @@ F$0OO
             }),
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
-        check_goto_definition_from_fixture(analysis, fixture, false);
+        check_goto_definition_from_fixture(analysis, fixture);
     }
 
     #[test]
@@ -803,7 +772,7 @@ f$0oo()
             }),
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
-        check_goto_definition_from_fixture(analysis, fixture, false);
+        check_goto_definition_from_fixture(analysis, fixture);
     }
 
     #[test]
@@ -838,6 +807,6 @@ j$0ava_library()
             }),
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
-        check_goto_definition_from_fixture(analysis, fixture, false);
+        check_goto_definition_from_fixture(analysis, fixture);
     }
 }

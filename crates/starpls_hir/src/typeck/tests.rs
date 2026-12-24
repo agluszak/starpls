@@ -28,19 +28,6 @@ fn check_infer(input: &str, expect: Expect) {
         expect,
         InferenceOptions {
             allow_unused_definitions: true,
-            ..Default::default()
-        },
-    )
-}
-
-fn check_infer_with_code_flow_analysis(input: &str, expect: Expect) {
-    check_infer_with_options(
-        input,
-        expect,
-        InferenceOptions {
-            use_code_flow_analysis: true,
-            allow_unused_definitions: true,
-            ..Default::default()
         },
     )
 }
@@ -55,6 +42,7 @@ fn check_infer_with_options(input: &str, expect: Expect, options: InferenceOptio
     builder.add_function("rule");
     builder.add_function("macro");
     builder.add_function("struct");
+    builder.add_type(FixtureType::new("Label", vec![], vec![]));
     builder.add_type(FixtureType::new("File", vec![], vec![]));
     builder.add_type(FixtureType::new(
         "ctx",
@@ -1350,7 +1338,7 @@ miniature(
 
 #[test]
 fn test_simple_if_stmt() {
-    check_infer_with_code_flow_analysis(
+    check_infer(
         r#"
 cond = 1 < 2
 def f():
@@ -1400,10 +1388,10 @@ my_rule = repository_rule(
 )
 "#,
         expect![[r#"
-            26..29 "foo": File
+            26..29 "foo": Unknown
             32..35 "ctx": ctx
             32..40 "ctx.file": struct
-            32..44 "ctx.file.foo": File
+            32..44 "ctx.file.foo": Unknown
             49..53 "srcs": list[Target]
             56..59 "ctx": ctx
             56..64 "ctx.attr": struct
@@ -1417,10 +1405,10 @@ my_rule = repository_rule(
             150..167 "attr.label_list()": Attribute
             132..174 "{\n        \"srcs\": attr.label_list(),\n    }": dict[string, Attribute]
             81..177 "rule(\n    implementation = _rule_impl,\n    attrs = {\n        \"srcs\": attr.label_list(),\n    },\n)": rule
-            226..230 "srcs": list[Unknown]
+            226..230 "srcs": list[Label]
             233..247 "repository_ctx": repository_ctx
             233..252 "repository_ctx.attr": struct
-            233..257 "repository_ctx.attr.srcs": list[Unknown]
+            233..257 "repository_ctx.attr.srcs": list[Label]
             259..266 "my_rule": repository_rule
             269..284 "repository_rule": def repository_rule(implementation: Unknown, attrs: dict[string, Unknown] | None = None, local: bool = None, environ: Sequence[string] = [], configure: bool = False, remotable: bool = False, doc: string | None = None) -> callable
             307..328 "_repository_rule_impl": def _repository_rule_impl(repository_ctx) -> Unknown
@@ -1432,8 +1420,6 @@ my_rule = repository_rule(
             269..387 "repository_rule(\n    implementation = _repository_rule_impl,\n    attrs = {\n        \"srcs\": attr.label_list(),\n    },\n)": repository_rule
         "#]],
         InferenceOptions {
-            infer_ctx_attributes: true,
-            use_code_flow_analysis: true,
             allow_unused_definitions: true,
         },
     );
@@ -1576,8 +1562,6 @@ my_rule = rule(
             228..712 "rule(\n    implementation = _rule_impl,\n    attrs = {\n        \"a\": attr.bool(),\n        \"b\": attr.int(),\n        \"c\": attr.int_list(),\n        \"d\": attr.label(),\n        \"e\": attr.label_keyed_string_dict(),\n        \"f\": attr.label_list(),\n        \"g\": attr.output(),\n        \"h\": attr.output_list(),\n        \"i\": attr.string(),\n        \"j\": attr.string_dict(),\n        \"k\": attr.string_keyed_label_dict(),\n        \"l\": attr.string_list(),\n        \"m\": attr.string_list_dict(),\n    },\n)": rule
         "#]],
         InferenceOptions {
-            infer_ctx_attributes: true,
-            use_code_flow_analysis: true,
             allow_unused_definitions: true,
         },
     );
@@ -1606,16 +1590,16 @@ my_rule = repository_rule(
         expect![[r#"
             26..29 "ctx": repository_ctx
             26..34 "ctx.attr": struct
-            26..36 "ctx.attr.a": Unknown
+            26..36 "ctx.attr.a": Label
             41..44 "ctx": repository_ctx
             41..49 "ctx.attr": struct
-            41..51 "ctx.attr.b": dict[Unknown, string]
+            41..51 "ctx.attr.b": dict[Label, string]
             56..59 "ctx": repository_ctx
             56..64 "ctx.attr": struct
-            56..66 "ctx.attr.c": list[Unknown]
+            56..66 "ctx.attr.c": list[Label]
             71..74 "ctx": repository_ctx
             71..79 "ctx.attr": struct
-            71..81 "ctx.attr.d": dict[string, Unknown]
+            71..81 "ctx.attr.d": dict[string, Label]
             83..90 "my_rule": repository_rule
             93..108 "repository_rule": def repository_rule(implementation: Unknown, attrs: dict[string, Unknown] | None = None, local: bool = None, environ: Sequence[string] = [], configure: bool = False, remotable: bool = False, doc: string | None = None) -> callable
             131..141 "_rule_impl": def _rule_impl(ctx) -> Unknown
@@ -1639,47 +1623,8 @@ my_rule = repository_rule(
             93..314 "repository_rule(\n    implementation = _rule_impl,\n    attrs = {\n        \"a\": attr.label(),\n        \"b\": attr.label_keyed_string_dict(),\n        \"c\": attr.label_list(),\n        \"d\": attr.string_keyed_label_dict(),\n    },\n)": repository_rule
         "#]],
         InferenceOptions {
-            infer_ctx_attributes: true,
-            use_code_flow_analysis: true,
             allow_unused_definitions: true,
         },
-    );
-}
-
-#[test]
-fn test_infer_ctx_attrs_disabled() {
-    check_infer(
-        r#"
-def _rule_impl(ctx):
-    foo = ctx.file.foo
-    srcs = ctx.attr.srcs
-
-my_rule = rule(
-    implementation = _rule_impl,
-    attrs = {
-        "srcs": attr.label_list(),
-    },
-)    
-"#,
-        expect![[r#"
-            26..29 "foo": Unknown
-            32..35 "ctx": Unknown
-            32..40 "ctx.file": Unknown
-            32..44 "ctx.file.foo": Unknown
-            49..53 "srcs": Unknown
-            56..59 "ctx": Unknown
-            56..64 "ctx.attr": Unknown
-            56..69 "ctx.attr.srcs": Unknown
-            71..78 "my_rule": rule
-            81..85 "rule": def rule(*args, **kwargs) -> Unknown
-            108..118 "_rule_impl": def _rule_impl(ctx) -> Unknown
-            142..148 "\"srcs\"": Literal["srcs"]
-            150..154 "attr": attr
-            150..165 "attr.label_list": def label_list(*args, **kwargs) -> Unknown
-            150..167 "attr.label_list()": Attribute
-            132..174 "{\n        \"srcs\": attr.label_list(),\n    }": dict[string, Attribute]
-            81..177 "rule(\n    implementation = _rule_impl,\n    attrs = {\n        \"srcs\": attr.label_list(),\n    },\n)": rule
-        "#]],
     );
 }
 
@@ -1731,7 +1676,7 @@ foo(
 
 #[test]
 fn test_if_elif_stmt() {
-    check_infer_with_code_flow_analysis(
+    check_infer(
         r#"
 cond = 1 < 2
 def f():
@@ -1980,7 +1925,7 @@ fail(msg = "foo", attr = "bar")
 
 #[test]
 fn test_if_else_stmts() {
-    check_infer_with_code_flow_analysis(
+    check_infer(
         r#"
 cond = 1 < 2
 def f():
@@ -2010,7 +1955,7 @@ def f():
 
 #[test]
 fn test_nested_if_stmts() {
-    check_infer_with_code_flow_analysis(
+    check_infer(
         r#"
 cond = 1 < 2
 def f():
@@ -2056,7 +2001,7 @@ def f():
 
 #[test]
 fn test_possibly_unbound() {
-    check_infer_with_code_flow_analysis(
+    check_infer(
         r#"
 def f():
     if 1 < 2:
@@ -2078,7 +2023,7 @@ def f():
 
 #[test]
 fn test_unreachable() {
-    check_infer_with_code_flow_analysis(
+    check_infer(
         r#"
 def f():
     for x in 1, 2, 3:
@@ -2142,7 +2087,7 @@ def h():
 
 #[test]
 fn test_for() {
-    check_infer_with_code_flow_analysis(
+    check_infer(
         r#"
 def f():
     x = 1
@@ -2229,7 +2174,7 @@ def baz():
             255..256 "x": Literal[2]
             259..260 "2": Literal[2]
             265..270 "print": def print(*args: Any, str: string = None) -> None
-            271..272 "x": Literal[2]
+            271..272 "x": int
             265..273 "print(x)": None
             278..279 "_": Literal[123]
             282..285 "123": Literal[123]
@@ -2263,7 +2208,7 @@ def baz():
 
 #[test]
 fn test_unreachable_fail() {
-    check_infer_with_code_flow_analysis(
+    check_infer(
         r#"
 def foo():
     if 1 < 2:
@@ -2307,7 +2252,7 @@ y = 234
 
 #[test]
 fn test_definitions_beyond_current_scope() {
-    check_infer_with_code_flow_analysis(
+    check_infer(
         r#"
 foo = 123
 [x + foo for x in [1, 2, 3]]
@@ -2358,4 +2303,29 @@ fn test_assign_int_literal_to_bool() {
 
     assert!(assign_tys(&db, &TyKind::Int(Some(1)).intern(), &Ty::bool()));
     assert!(assign_tys(&db, &TyKind::Int(Some(0)).intern(), &Ty::bool()));
+}
+
+#[test]
+fn narrow_after_early_return() {
+    check_infer(
+        r#"
+def f(cond):
+    x = "text" if cond else None
+    if None == x:
+        return x
+    return x
+"#,
+        expect![[r#"
+        18..19 "x": string | None
+        22..28 "\"text\"": Literal["text"]
+        32..36 "cond": Unknown
+        42..46 "None": None
+        22..46 "\"text\" if cond else None": string | None
+        54..58 "None": None
+        62..63 "x": string | None
+        54..63 "None == x": bool
+        80..81 "x": None
+        93..94 "x": string
+    "#]],
+    );
 }

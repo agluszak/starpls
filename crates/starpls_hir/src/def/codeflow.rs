@@ -26,6 +26,11 @@ pub(crate) type FlowNodeId = Id<FlowNode>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FlowNode {
     Start,
+    NoneGuard {
+        name: Name,
+        is_none: bool,
+        antecedent: FlowNodeId,
+    },
     Assign {
         expr: ExprId,
         name: Name,
@@ -122,6 +127,20 @@ impl<'a> CodeFlowLoweringContext<'a> {
                 self.lower_expr(*test);
 
                 let pre_if_node = self.curr_node;
+                let else_node = if let Some((name, is_none)) = self.none_guard(*test) {
+                    self.curr_node = self.new_flow_node(FlowNode::NoneGuard {
+                        name: name.clone(),
+                        is_none,
+                        antecedent: pre_if_node,
+                    });
+                    self.new_flow_node(FlowNode::NoneGuard {
+                        name,
+                        is_none: !is_none,
+                        antecedent: pre_if_node,
+                    })
+                } else {
+                    pre_if_node
+                };
                 let post_if_node = self.new_flow_node(FlowNode::Branch {
                     antecedents: Vec::new(),
                 });
@@ -129,25 +148,28 @@ impl<'a> CodeFlowLoweringContext<'a> {
                 self.push_antecedent(post_if_node, self.curr_node);
                 match elif_or_else_stmts {
                     Some(Either::Left(elif_stmt)) => {
-                        self.curr_node = pre_if_node;
+                        self.curr_node = else_node;
                         self.lower_stmt(*elif_stmt);
                         self.push_antecedent(post_if_node, self.curr_node);
                     }
                     Some(Either::Right(else_stmts)) => {
-                        self.curr_node = pre_if_node;
+                        self.curr_node = else_node;
                         self.lower_stmts(else_stmts);
                         self.push_antecedent(post_if_node, self.curr_node);
                     }
                     _ => {
-                        self.push_antecedent(post_if_node, pre_if_node);
+                        self.push_antecedent(post_if_node, else_node);
                     }
                 }
 
                 self.curr_node = self.finish_branch_or_loop_node(post_if_node);
             }
 
-            Stmt::Return { expr: Some(expr) } => {
-                self.lower_expr(*expr);
+            Stmt::Return { expr } => {
+                if let Some(expr) = expr {
+                    self.lower_expr(*expr);
+                }
+                self.curr_node = self.unreachable_node;
             }
 
             Stmt::Expr { expr } => {
@@ -208,6 +230,36 @@ impl<'a> CodeFlowLoweringContext<'a> {
             }
 
             _ => {}
+        }
+    }
+
+    fn none_guard(&self, test: ExprId) -> Option<(Name, bool)> {
+        use starpls_syntax::ast::BinaryOp;
+        use starpls_syntax::ast::CmpOp;
+
+        use crate::def::Literal;
+        let Expr::Binary {
+            lhs,
+            rhs,
+            op: Some(BinaryOp::Cmp(op @ (CmpOp::Eq | CmpOp::Ne))),
+        } = &self.module[test]
+        else {
+            return None;
+        };
+        match (&self.module[*lhs], &self.module[*rhs]) {
+            (
+                Expr::Name { name },
+                Expr::Literal {
+                    literal: Literal::None,
+                },
+            )
+            | (
+                Expr::Literal {
+                    literal: Literal::None,
+                },
+                Expr::Name { name },
+            ) => Some((name.clone(), matches!(op, CmpOp::Eq))),
+            _ => None,
         }
     }
 

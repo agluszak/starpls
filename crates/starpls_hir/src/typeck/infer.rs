@@ -96,13 +96,6 @@ impl TyContext<'_> {
             return;
         }
 
-        if !self.shared_state.options.use_code_flow_analysis {
-            for stmt in stmts.iter() {
-                self.walk_stmt(file, *stmt);
-            }
-            return;
-        }
-
         let cfg = code_flow_graph(self.db, file).cfg(self.db);
         let mut prev_flow_node_or_unreachable = {
             self.walk_stmt(file, stmts[0]);
@@ -500,23 +493,6 @@ impl TyContext<'_> {
                                 match receiver_ty.kind() {
                                     TyKind::Struct(Some(Struct::FieldSignature { ty })) => {
                                         return ty.clone()
-                                    }
-                                    TyKind::Struct(Some(Struct::RuleAttributes {
-                                        rule_kind,
-                                        attrs,
-                                    })) => {
-                                        return attrs
-                                            .attrs
-                                            .iter()
-                                            .find_map(|(name, attr)| {
-                                                if name == field {
-                                                    attr.as_ref()
-                                                        .map(|attr| attr.resolved_ty(rule_kind))
-                                                } else {
-                                                    None
-                                                }
-                                            })
-                                            .unwrap_or_else(|| self.unknown_ty());
                                     }
                                     TyKind::Struct(_) | TyKind::ProviderInstance(_) => {
                                         return self.unknown_ty()
@@ -1519,12 +1495,8 @@ impl TyContext<'_> {
                                 }
                             }
 
-                            if self.shared_state.options.use_code_flow_analysis {
-                                var_defs.push((file, *expr, *source));
-                                continue;
-                            } else {
-                                self.infer_assign(*file, *expr, *source, None, def_execution_scope)
-                            }
+                            var_defs.push((file, *expr, *source));
+                            continue;
                         }
                         ScopeDef::Function(def) => {
                             if let Some(stmt) = def.stmt() {
@@ -1565,8 +1537,19 @@ impl TyContext<'_> {
                     self.infer_assign(*file, expr, source, known_ty.clone(), def_execution_scope)
                 }));
 
-                if known_ty.is_some() {
-                    return known_ty;
+                if let Some(known) = known_ty {
+                    if matches!(known.kind(), TyKind::Union(_)) {
+                        return self
+                            .infer_name_from_code_flow(
+                                file,
+                                name,
+                                hir_id,
+                                curr_execution_scope,
+                                &known,
+                            )
+                            .or(Some(known));
+                    }
+                    return Some(known);
                 }
 
                 (def_execution_scope, effective_ty)
@@ -1645,6 +1628,36 @@ impl TyContext<'_> {
             let curr_node = &cfg.flow_nodes[curr_node_id];
             let curr_node_ty = match &curr_node {
                 FlowNode::Start => start_ty.clone(),
+                FlowNode::NoneGuard {
+                    name: guarded,
+                    is_none,
+                    antecedent,
+                } => {
+                    if name != guarded {
+                        curr_node_id = *antecedent;
+                        continue;
+                    }
+                    let previous = self.infer_ref_from_flow_node(
+                        cfg,
+                        file,
+                        execution_scope,
+                        name,
+                        start_ty,
+                        *antecedent,
+                    )?;
+                    if let TyKind::Union(members) = previous.kind()
+                        && members.iter().any(|ty| matches!(ty.kind(), TyKind::None))
+                    {
+                        Ty::union(
+                            members
+                                .iter()
+                                .filter(|ty| matches!(ty.kind(), TyKind::None) == *is_none)
+                                .cloned(),
+                        )
+                    } else {
+                        previous
+                    }
+                }
                 FlowNode::Assign {
                     expr,
                     name: node_name,
@@ -1715,7 +1728,7 @@ impl TyContext<'_> {
             true
         } else {
             match &cfg.flow_nodes[from_node] {
-                FlowNode::Assign { antecedent, .. } => {
+                FlowNode::NoneGuard { antecedent, .. } | FlowNode::Assign { antecedent, .. } => {
                     self.exists_flow_path(cfg, file, *antecedent, to_node)
                 }
                 FlowNode::Branch { antecedents } => antecedents
@@ -2015,11 +2028,7 @@ impl TyContext<'_> {
         }
 
         let ty = self
-            .shared_state
-            .options
-            .infer_ctx_attributes
-            .then(|| self.infer_param_from_rule_usage(file, param))
-            .and_then(|ty| ty)
+            .infer_param_from_rule_usage(file, param)
             .unwrap_or_else(|| {
                 let module = module(self.db, file);
                 let usage = module.param_to_def_stmt.get(&param).map(|(stmt, _)| *stmt);
@@ -2078,6 +2087,7 @@ impl TyContext<'_> {
                         )
                         .intern(),
                     ),
+                    (_, None) => Some(ty.clone()),
                     _ => None,
                 }
             }

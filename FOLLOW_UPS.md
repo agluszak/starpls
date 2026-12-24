@@ -1,19 +1,5 @@
 # Starpls engineering notes
 
-## Linux x86-64 build comparison
-
-On 2026-12-24 both trials built the optimized server, passed all seven Bazel test targets and produced byte-identical Rust bindings for all three protobuf schemas. Both used Bazel 9.4.0, Rust 1.100.1, the same Starpls sources and the same 176 resolved crate versions.
-
-| Local Bazel elapsed time | rules_rust 0.76.2 | rules_rs 0.2.7 |
-| --- | ---: | ---: |
-| Fresh output base | 78.68 s | 161.14 s |
-| No changes | 0.27 s | 1.04 s |
-| Comment edit in main.rs | 4.99 s | 5.66 s |
-
-These are single observations. Downloads, shared caches, overlapping work and different LLVM toolchains affect the timings. The rules_rs trial used its patched rules_rust, generated temporary Cargo manifests for dependency resolution and switched to the llvm module. The original LLVM toolchain failed analysis because its rules_cc selection referenced a missing use_libtool_on_macos_setting target.
-
-Keep rules_rust for now. It resolves crate specs directly from MODULE.bazel and records the graph in MODULE.bazel.lock. The tested rules_rs setup needs Cargo.toml and Cargo.lock. Both expose the rules_rust rust-analyzer setup target. End-to-end Rust editor integration and release comparisons on other platforms remain unverified.
-
 ## Workspace indexing
 
 The optimized scan of 5,000 local BUILD files with 50,000 literal targets took 134 ms. Five cancellations after 50 ms took 97–123 microseconds from signal to worker return. The scanner checks cancellation between directory entries. A single large file or a slow filesystem can increase latency.

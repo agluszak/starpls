@@ -160,8 +160,6 @@ impl std::error::Error for Cancelled {}
 
 #[derive(Clone, Debug, Default)]
 pub struct InferenceOptions {
-    pub infer_ctx_attributes: bool,
-    pub use_code_flow_analysis: bool,
     pub allow_unused_definitions: bool,
 }
 
@@ -274,13 +272,17 @@ impl Ty {
                     .map(move |(index, field)| {
                         let resolved = resolve_builtin_type_ref(db, &field.type_ref).0;
                         let resolved = match (resolved.kind(), data) {
-                            // If `TyData` is set, this means the current type is either `ctx` or `repository_ctx`.
-                            // Override the `attr` field for both of these types.
                             (TyKind::Struct(_), Some(TyData::Attributes(kind, attrs)))
-                                if field.name.as_str() == "attr" =>
+                                if field.name.as_str() == "attr"
+                                    || (*kind == RuleKind::Build
+                                        && matches!(
+                                            field.name.as_str(),
+                                            "files" | "file" | "executable" | "outputs"
+                                        )) =>
                             {
                                 TyKind::Struct(Some(Struct::RuleAttributes {
                                     rule_kind: kind.clone(),
+                                    projection: field.name.clone(),
                                     attrs: attrs.clone(),
                                 }))
                                 .intern()
@@ -311,6 +313,28 @@ impl Ty {
                     }
                 });
                 Fields::Union(acc.into_iter())
+            }
+            TyKind::Struct(Some(Struct::RuleAttributes {
+                rule_kind,
+                projection,
+                attrs,
+            })) => {
+                let fields = attrs
+                    .attrs
+                    .iter()
+                    .filter_map(|(name, attr)| {
+                        let attr = attr.as_ref()?;
+                        let ty = attr.context_ty(db, rule_kind, projection.as_str())?;
+                        Some((
+                            Field(FieldInner::StructField {
+                                name: name.clone(),
+                                doc: attr.doc.as_ref().map(|doc| doc.value(db).to_string()),
+                            }),
+                            ty,
+                        ))
+                    })
+                    .collect::<Vec<_>>();
+                Fields::Union(fields.into_iter())
             }
             TyKind::Struct(strukt) => Fields::Struct(
                 strukt
@@ -1369,6 +1393,8 @@ pub enum AttributeKind {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Attribute {
+    pub(crate) single_file: bool,
+    pub(crate) executable: bool,
     pub kind: AttributeKind,
     pub doc: Option<InternedString>,
     pub mandatory: bool,
@@ -1384,6 +1410,8 @@ impl Attribute {
     ) -> Self {
         Self {
             kind,
+            single_file: false,
+            executable: false,
             doc,
             mandatory,
             default_value,
@@ -1406,12 +1434,34 @@ impl Attribute {
         }
     }
 
-    pub fn resolved_ty(&self, rule_kind: &RuleKind) -> Ty {
+    fn context_ty(&self, db: &dyn Db, rule_kind: &RuleKind, projection: &str) -> Option<Ty> {
+        use AttributeKind::*;
+        let file = || {
+            builtin_types(db, Dialect::Bazel)
+                .types(db)
+                .get("File")
+                .cloned()
+                .unwrap_or_else(Ty::unknown)
+        };
+        match (projection, &self.kind) {
+            ("attr", _) => Some(self.resolved_ty(db, rule_kind)),
+            ("files", Label | LabelList) => Some(Ty::list(file())),
+            ("file", Label) if self.single_file => Some(file()),
+            ("executable", Label) if self.executable => Some(file()),
+            ("outputs", Output) => Some(file()),
+            ("outputs", OutputList) => Some(Ty::list(file())),
+            _ => None,
+        }
+    }
+
+    fn resolved_ty(&self, db: &dyn Db, rule_kind: &RuleKind) -> Ty {
         let resolved_label_ty = || match rule_kind {
             RuleKind::Build => Ty::target(),
-            // TODO(withered-magic): This should be the `Label` type, maybe we should retrieve it
-            // from the builtins?
-            RuleKind::Repository => Ty::unknown(),
+            RuleKind::Repository => builtin_types(db, Dialect::Bazel)
+                .types(db)
+                .get("Label")
+                .cloned()
+                .unwrap_or_else(Ty::unknown),
         };
 
         match self.kind {
@@ -1537,6 +1587,7 @@ pub(crate) enum Struct {
         ty: Ty,
     },
     RuleAttributes {
+        projection: Name,
         rule_kind: RuleKind,
         attrs: Arc<RuleAttributes>,
     },

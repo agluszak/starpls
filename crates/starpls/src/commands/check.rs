@@ -27,7 +27,6 @@ use walkdir::DirEntry;
 use walkdir::WalkDir;
 
 use crate::bazel::BazelContext;
-use crate::commands::InferenceOptions;
 use crate::document::DefaultFileLoader;
 use crate::document::PathInterner;
 use crate::document::{self};
@@ -48,9 +47,6 @@ pub(crate) struct CheckCommand {
 
     #[clap(long = "ext")]
     pub(crate) extensions: Vec<String>,
-
-    #[command(flatten)]
-    pub(crate) inference_options: InferenceOptions,
 }
 
 impl CheckCommand {
@@ -72,14 +68,7 @@ impl CheckCommand {
             fetch_repo_sender,
         );
 
-        let mut analysis = Analysis::new(
-            Arc::new(loader),
-            starpls_ide::InferenceOptions {
-                infer_ctx_attributes: self.inference_options.infer_ctx_attributes,
-                use_code_flow_analysis: self.inference_options.use_code_flow_analysis,
-                ..Default::default()
-            },
-        );
+        let mut analysis = Analysis::new(Arc::new(loader), Default::default());
 
         analysis.set_builtin_defs(builtins, bazel_cx.rules);
 

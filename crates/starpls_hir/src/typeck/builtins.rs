@@ -365,6 +365,8 @@ impl BuiltinFunction {
             (Some("attr"), attr) => {
                 let mut doc: Option<InternedString> = None;
                 let mut mandatory = false;
+                let mut single_file = false;
+                let mut executable = false;
                 let mut default_ptr = None;
                 for (arg, ty) in args {
                     if let Argument::Keyword { name, expr } = arg {
@@ -373,6 +375,13 @@ impl BuiltinFunction {
                                 if let TyKind::String(Some(s)) = ty.kind() {
                                     doc = Some(*s);
                                 }
+                            }
+                            "allow_single_file" => {
+                                single_file =
+                                    matches!(ty.kind(), TyKind::Bool(Some(true)) | TyKind::List(_))
+                            }
+                            "executable" => {
+                                executable = matches!(ty.kind(), TyKind::Bool(Some(true)))
                             }
                             "mandatory" => {
                                 if let TyKind::Bool(Some(b)) = ty.kind() {
@@ -389,7 +398,7 @@ impl BuiltinFunction {
                     }
                 }
 
-                TyKind::Attribute(Some(Attribute::new(
+                let mut attribute = Attribute::new(
                     match attr {
                         "bool" => AttributeKind::Bool,
                         "int" => AttributeKind::Int,
@@ -414,7 +423,10 @@ impl BuiltinFunction {
                             value: text_range,
                         })
                     }),
-                )))
+                );
+                attribute.single_file = single_file;
+                attribute.executable = executable;
+                TyKind::Attribute(Some(attribute))
             }
 
             (None, "tag_class") => {
@@ -984,6 +996,8 @@ pub(crate) fn common_attributes_query(db: &dyn Db) -> CommonAttributes {
                             db,
                             normalize_doc_text(&attr.doc).into_boxed_str(),
                         )),
+                        single_file: false,
+                        executable: false,
                         mandatory: attr.is_mandatory,
                         default_value: Some(Either::Right(InternedString::new(
                             db,
