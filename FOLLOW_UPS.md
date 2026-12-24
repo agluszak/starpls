@@ -31,9 +31,12 @@ Follow rust-analyzer's [search](https://github.com/rust-lang/rust-analyzer/blob/
 
 ### 3. Quick fixes and refactoring
 
-- [ ] Add missing dependencies, create targets, correct labels and attributes, and suggest documented replacements for deprecated APIs.
+- [x] Offer documented replacements for deprecated keyword arguments and directly named callables already in scope. Check resolved imports, aliases, required arguments, duplicate keywords and incompatible types.
+- [ ] Support replacements requiring load edits, positional or unpacked arguments and cross-module migrations. Add missing dependencies, create targets and correct labels and attributes.
 - [x] Diagnose unused loads and recheck usage before removing a binding. Merge and sort adjacent, uncommented single-line loads via `source.organizeImports`. Check shadowing, stale diagnostics, comments and conflicting aliases.
-- [ ] Extend organization to multiline loads and attached comments. Convert label spelling and extract variables.
+- [x] Merge and sort multiline loads with attached comments. Check CRLF preservation, idempotence and ambiguous comment boundaries.
+- [x] Include implicit name and visibility attributes in symbolic macro completion, signatures and argument validation.
+- [ ] Convert label spelling and extract variables.
 - [ ] Move targets between packages and handle workspace/willRenameFiles. Check shadowing, ambiguity and multi-file edits before offering changes.
 
 ### 4. Bzlmod and bazelrc

@@ -602,29 +602,18 @@ impl Ty {
                         TyKind::Dict(Ty::string(), Ty::any(), None).intern(),
                     ))),
             ),
-            TyKind::Macro(makro) => Params::Macro(
-                makro
-                    .attrs
-                    .as_ref()
-                    .map(|attrs| {
-                        attrs.attrs.iter().filter_map(|(name, attr)| {
-                            attr.as_ref().map(|attr| {
-                                (
-                                    Param(
-                                        RuleParam::Keyword {
-                                            name: name.clone(),
-                                            attr: attr.clone(),
-                                        }
-                                        .into(),
-                                    ),
-                                    attr.expected_ty(),
-                                )
-                            })
-                        })
-                    })
-                    .into_iter()
-                    .flatten(),
-            ),
+            TyKind::Macro(makro) => Params::Macro(makro.attrs().map(|(name, attr)| {
+                (
+                    Param(
+                        RuleParam::Keyword {
+                            name: name.clone(),
+                            attr: attr.clone(),
+                        }
+                        .into(),
+                    ),
+                    attr.expected_ty(),
+                )
+            })),
             _ => return None,
         })
     }
@@ -986,6 +975,23 @@ impl Param {
                     })
             }
             _ => None,
+        }
+    }
+
+    pub fn is_required(&self, db: &dyn Db) -> bool {
+        match &self.0 {
+            ParamInner::Param { func, index } => {
+                !module(db, func.file(db))[func.params(db)[*index]].is_optional()
+            }
+            ParamInner::BuiltinParam { parent, index } => parent.params(db)[*index].is_mandatory(),
+            ParamInner::RuleParam(RuleParam::Keyword { attr, .. }) => attr.mandatory,
+            ParamInner::RuleParam(RuleParam::BuiltinKeyword(kind, index)) => {
+                common_attributes_query(db)
+                    .get(db, kind.clone(), *index)
+                    .1
+                    .mandatory
+            }
+            _ => false,
         }
     }
 
@@ -1637,36 +1643,24 @@ impl TyKind {
 /// A Bazel symbolic macro created by the `macro()` function.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Macro {
-    /// Attributes defined in the `attrs` argument to the `macro()` function.
-    pub(crate) attrs: Option<Arc<RuleAttributes>>,
+    /// Includes the implicit name and visibility attributes.
+    pub(crate) attrs: Arc<RuleAttributes>,
     pub(crate) doc: Option<InternedString>,
 }
 
 impl Macro {
     pub(crate) fn attrs(&self) -> impl Iterator<Item = (&Name, &Attribute)> {
         self.attrs
-            .as_ref()
-            .map(|attrs| {
-                attrs
-                    .attrs
-                    .iter()
-                    .filter_map(|(name, attr)| attr.as_ref().map(|attr| (name, attr)))
-            })
-            .into_iter()
-            .flatten()
+            .attrs
+            .iter()
+            .filter_map(|(name, attr)| attr.as_ref().map(|attr| (name, attr)))
     }
 
     pub(crate) fn disallowed_attrs(&self) -> impl Iterator<Item = &Name> {
         self.attrs
-            .as_ref()
-            .map(|attrs| {
-                attrs
-                    .attrs
-                    .iter()
-                    .filter_map(|(name, attr)| if attr.is_none() { Some(name) } else { None })
-            })
-            .into_iter()
-            .flatten()
+            .attrs
+            .iter()
+            .filter_map(|(name, attr)| attr.is_none().then_some(name))
     }
 }
 

@@ -1329,7 +1329,7 @@ miniature(
             271..276 "\"abc\"": Literal["abc"]
             211..279 "miniature(\n    a = \"abc\",\n    b = 1,\n    d = \"abc\",\n    e = \"abc\",\n)": None
 
-            211..279 Argument missing for attribute(s) "c"
+            211..279 Argument missing for attribute(s) "c", "name"
             245..246 Argument of type "Literal[1]" cannot be assigned to parameter of type "string"
             256..261 Cannot set attribute "d"
         "#]],

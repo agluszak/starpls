@@ -92,8 +92,130 @@ pub(super) fn remove_item(
     Ok(vec![])
 }
 
-// A commented or multiline statement is an ordering boundary. Do not move
-// bindings through a directive or across executable statements.
+#[derive(Default)]
+struct Imports {
+    multiline: bool,
+    items: BTreeMap<(bool, String), String>,
+}
+
+impl Imports {
+    fn render(self, module: &str, newline: &str) -> String {
+        let items = self.items.into_values().collect::<Vec<_>>();
+        if !self.multiline {
+            return format!("load({module}, {})", items.join(" ").trim_end_matches(','));
+        }
+        let mut result = format!("load({newline}    {module},{newline}");
+        for item in items {
+            for line in item.lines() {
+                result.push_str("    ");
+                result.push_str(line);
+                result.push_str(newline);
+            }
+        }
+        result.push(')');
+        result
+    }
+}
+
+// Split the trivia between bindings. Inline comments belong to the preceding
+// binding, standalone comment lines to the next one. Reject ambiguous layouts.
+fn gap(raw: &str) -> Option<(&str, Vec<&str>)> {
+    let mut lines = raw.split('\n');
+    let first = lines.next()?.trim();
+    let rest = first.strip_prefix(',').unwrap_or(first).trim_start();
+    if !rest.is_empty() && !rest.starts_with('#') {
+        return None;
+    }
+    let mut leading = Vec::new();
+    let mut lines = lines.peekable();
+    while let Some(line) = lines.next() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            leading.push(line);
+        } else if !line.is_empty() || lines.peek().is_some() {
+            return None;
+        }
+    }
+    Some((rest, leading))
+}
+
+fn organize_group(group: Vec<ast::LoadStmt>, text: &str, newline: &str) -> Option<String> {
+    let mut modules = BTreeMap::<String, Imports>::new();
+    let mut bindings = BTreeMap::new();
+    for load in group {
+        let span = load.syntax().text_range();
+        let module = load.module()?;
+        let label = module.syntax().text_range();
+        let prefix = &text[usize::from(span.start())..usize::from(label.end())];
+        let body = &text[std::ops::Range::<usize>::from(span)];
+        if prefix.contains('#')
+            || body.contains("# keep")
+            || body.contains("buildifier:")
+            || body.contains("# type:")
+        {
+            return None;
+        }
+        let module = module.syntax().text().to_string();
+        let entries = modules.entry(module.clone()).or_default();
+        entries.multiline |= body.contains('\n');
+        let mut items = load.items().peekable();
+        let first = items.peek()?.syntax().text_range().start();
+        let (module_comment, mut leading) =
+            gap(&text[usize::from(label.end())..usize::from(first)])?;
+        if !module_comment.is_empty() {
+            return None;
+        }
+        while let Some(item) = items.next() {
+            let name = match &item {
+                ast::LoadItem::Direct(d) => ast::String::cast(d.name()?)?.value()?.to_string(),
+                ast::LoadItem::Aliased(a) => a.alias()?.syntax().text().to_string(),
+            };
+            let range = item.syntax().text_range();
+            let raw = &text[std::ops::Range::<usize>::from(range)];
+            if raw.contains(['#', '\n']) {
+                return None;
+            }
+            let end = usize::from(range.end());
+            let next = items.peek().map_or(usize::from(span.end()) - 1, |node| {
+                usize::from(node.syntax().text_range().start())
+            });
+            let (inline, following) = gap(&text[end..next])?;
+            let mut value = String::new();
+            for comment in leading {
+                value.push_str(comment);
+                value.push('\n');
+            }
+            leading = following;
+            value.push_str(raw);
+            value.push(',');
+            if !inline.is_empty() {
+                value.push_str("  ");
+                value.push_str(inline);
+            }
+            if let Some((old_module, old_value)) =
+                bindings.insert(name.clone(), (module.clone(), value.clone()))
+            {
+                if old_module != module || old_value != value || value.contains('#') {
+                    return None;
+                }
+            }
+            entries
+                .items
+                .insert((matches!(item, ast::LoadItem::Aliased(_)), name), value);
+        }
+        if !leading.is_empty() {
+            return None;
+        }
+    }
+    Some(
+        modules
+            .into_iter()
+            .map(|(module, imports)| imports.render(&module, newline))
+            .collect::<Vec<_>>()
+            .join(newline),
+    )
+}
+
 pub(super) fn organize(
     root: &SyntaxNode,
     text: &str,
@@ -104,8 +226,7 @@ pub(super) fn organize(
         let span = load.syntax().text_range();
         let start = usize::from(span.start());
         let end = usize::from(span.end());
-        if text[start..end].contains(['\n', '#'])
-            || !text[..start].rsplit('\n').next().unwrap().is_empty()
+        if !text[..start].rsplit('\n').next().unwrap().is_empty()
             || !text[end..].split('\n').next().unwrap().trim().is_empty()
         {
             continue;
@@ -123,7 +244,7 @@ pub(super) fn organize(
         }
     }
     let mut edits = Vec::new();
-    'group: for group in groups {
+    for group in groups {
         let range = group[0]
             .syntax()
             .text_range()
@@ -136,45 +257,11 @@ pub(super) fn organize(
         {
             continue;
         }
-        let mut modules = BTreeMap::<String, BTreeMap<(bool, String), String>>::new();
-        let mut bindings = BTreeMap::new();
-        for load in group {
-            let Some(module) = load.module() else {
-                continue 'group;
-            };
-            let module = module.syntax().text().to_string();
-            let entries = modules.entry(module.clone()).or_default();
-            for item in load.items() {
-                let name = match &item {
-                    ast::LoadItem::Direct(d) => d
-                        .name()
-                        .and_then(ast::String::cast)
-                        .and_then(|s| s.value())
-                        .map(String::from),
-                    ast::LoadItem::Aliased(a) => a.alias().map(|n| n.syntax().text().to_string()),
-                };
-                let Some(name) = name else { continue 'group };
-                let raw = item.syntax().text().to_string();
-                let binding = (&module, &raw);
-                if let Some((old_module, old_item)) = bindings.get(&name)
-                    && (old_module, old_item) != binding
-                {
-                    continue 'group;
-                }
-                bindings.insert(name.clone(), (module.clone(), raw.clone()));
-                entries.insert((matches!(item, ast::LoadItem::Aliased(_)), name), raw);
-            }
-        }
         let old = &text[std::ops::Range::<usize>::from(range)];
         let newline = if old.contains("\r\n") { "\r\n" } else { "\n" };
-        let new = modules
-            .into_iter()
-            .map(|(module, items)| {
-                let names = items.into_values().collect::<Vec<_>>().join(", ");
-                format!("load({module}, {names})")
-            })
-            .collect::<Vec<_>>()
-            .join(newline);
+        let Some(new) = organize_group(group, text, newline) else {
+            continue;
+        };
         if new != old {
             edits.push(edit(lines, range, new)?);
         }
@@ -220,6 +307,21 @@ mod tests {
     }
 
     #[test]
+    fn merge_preserves_binding_comments_and_line_endings() {
+        let input = "load(':m', 'z')\r\nload(\r\n    ':m',\r\n    # alias\r\n    a = 'x',  # why\r\n    'b',\r\n)";
+        let expected =
+            "load(\r\n    ':m',\r\n    'b',\r\n    'z',\r\n    # alias\r\n    a = 'x',  # why\r\n)";
+        let organize_text = |text: &str| {
+            let root = parse_module(text, &mut |_| panic!("invalid fixture")).syntax();
+            organize(&root, text, &LineIndex::new(text)).unwrap()
+        };
+        let edits = organize_text(input);
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].new_text, expected);
+        assert!(organize_text(expected).is_empty());
+    }
+
+    #[test]
     fn organize_respects_comments_conflicts_and_code_boundaries() {
         for text in [
             "load(':m', 'z')\n# keep\nload(':m', 'a')",
@@ -227,6 +329,10 @@ mod tests {
             "load(':m', 'z')\nx = z\nload(':m', 'a')",
             "load(':z', 'x')\nload(':a', 'x')",
             "load(':m', 'z')  # keep\nload(':m', 'a')",
+            "load(':m',\n    'z',  # keep\n    'a',\n)",
+            "load(':m',\n    'z',\n    'a',\n    # orphan\n)",
+            "load(':m',  # module note\n    'z',\n    'a',\n)",
+            "load(':m',\n    'z',\n\n    'a',\n)",
         ] {
             let root = parse_module(text, &mut |_| panic!("invalid fixture")).syntax();
             assert!(

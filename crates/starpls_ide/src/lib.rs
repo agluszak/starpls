@@ -411,6 +411,10 @@ impl AnalysisSnapshot {
         })
     }
 
+    pub fn documented_replacement(&self, diagnostic: &Diagnostic) -> Cancellable<Option<String>> {
+        self.query(|db| diagnostics::replacement(db, diagnostic))
+    }
+
     pub fn document_symbols(&self, file_id: FileId) -> Cancellable<Option<Vec<DocumentSymbol>>> {
         self.query(|db| document_symbols::document_symbols(db, file_id))
     }

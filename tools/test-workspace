@@ -237,11 +237,14 @@ def exercise_loads(client):
         'load(":original.bzl", "original")  # @unused\n'
         'load(":missing.bzl", "old")\n'
         'load(":legacy.bzl", "Info", "current")\n'
+        '\nload(\n    ":legacy.bzl",\n    # migration\n    replacement = "new",  # public API\n    "extra",\n)\n'
         "result = renamed(old_arg = 1)\n"
         'old_rule(name = "x", legacy = "a")\n'
         'old_macro(name = "y", legacy = "b")\n'
         "unknown = old(old_arg = 1)\n"
         "typed = current()  # type: Info\n"
+        "use = (extra, replacement)\n"
+        'old_rule(name = "bad", number = "text")\n'
         "def shadow(spare):\n    return spare\n"
     )
     client.open("caller.bzl", text)
@@ -259,17 +262,26 @@ def exercise_loads(client):
     ]
     assert [d["message"] for d in unused] == ['Unused load of "spare"'], diagnostics
     deprecated = [d for d in diagnostics if 2 in d.get("tags", [])]
-    assert len(deprecated) == 6, diagnostics
-    assert {d["range"]["start"]["line"] for d in deprecated} == {5, 6, 7}
+    assert len(deprecated) == 8, diagnostics
+    assert {d["range"]["start"]["line"] for d in deprecated} == {12, 13, 14, 18}
 
-    def actions(kind):
+    def actions(kind, issues=unused):
         return client.request(
             "textDocument/codeAction",
             textDocument=client.doc,
-            range=unused[0]["range"],
-            context={"diagnostics": unused, "only": [kind]},
+            range=issues[0]["range"],
+            context={"diagnostics": issues, "only": [kind]},
         )
 
+    replacements = []
+    for issue in deprecated:
+        for fix in actions("quickfix", [issue]) or []:
+            (change,) = fix["edit"]["changes"][uri]
+            assert change["range"] == issue["range"]
+            replacements.append(change["newText"])
+    assert sorted(replacements) == ["current", "current", "new_arg", "replacement"], (
+        replacements
+    )
     (fix,) = actions("quickfix")
     (change,) = fix["edit"]["changes"][uri]
     start, end = (change["range"][key]["character"] for key in ("start", "end"))
@@ -277,7 +289,11 @@ def exercise_loads(client):
         ', spare = "other"', ""
     ), change
     (organize,) = actions("source.organizeImports")
-    edit, second = organize["edit"]["changes"][uri]
+    edit, second, third = organize["edit"]["changes"][uri]
+    assert (
+        third["newText"]
+        == 'load(\n    ":legacy.bzl",\n    "extra",\n    # migration\n    replacement = "new",  # public API\n)'
+    ), third
     assert edit["range"]["end"]["line"] == 1
     assert second["range"]["start"]["line"] == 3
     assert (
@@ -296,6 +312,33 @@ def exercise_loads(client):
         },
     )
     assert not actions("quickfix")
+    client.send(
+        "textDocument/didChange",
+        {
+            "textDocument": {**client.doc, "version": 3},
+            "contentChanges": [
+                {
+                    "text": text.replace("old_arg = 1)", "old_arg = 1, new_arg = 2)")
+                    .replace('legacy = "a")', 'legacy = "a", current = "a")')
+                    .replace('legacy = "b")', 'legacy = "b", current = "b")')
+                }
+            ],
+        },
+    )
+    for issue in deprecated:
+        if issue["range"]["start"]["line"] != 18:
+            assert not actions("quickfix", [issue]), issue
+    client.send(
+        "textDocument/didChange",
+        {
+            "textDocument": {**client.doc, "version": 4},
+            "contentChanges": [
+                {"text": 'load(":legacy.bzl", "old_macro")\nold_macro()\n'}
+            ],
+        },
+    )
+    labels = {item["label"] for item in client.at("completion", 1, len("old_macro("))}
+    assert {"name=", "visibility=", "current="} <= labels, labels
 
 
 def exercise(client):
@@ -389,7 +432,7 @@ def exercise(client):
 
 def main(root):
     (root / "caller.bzl").write_text("")
-    (root / "legacy.bzl").write_text('''def old(old_arg):
+    (root / "legacy.bzl").write_text('''def old(old_arg=None, new_arg=None):
     """Deprecated: Use new instead.
 
     Args:
@@ -397,6 +440,10 @@ def main(root):
     """
     return old_arg
 
+def new(old_arg):
+    return old_arg
+
+extra = 2
 other = 1
 Info = provider()
 
@@ -411,8 +458,8 @@ def current():
 def _impl(ctx):
     pass
 
-old_rule = rule(implementation = _impl, doc = "Deprecated: Use new_rule.", attrs = {"legacy": attr.string(doc = "Deprecated: Use current.")})
-old_macro = macro(implementation = _impl, doc = "Deprecated: Use new_macro.", attrs = {"legacy": attr.string(doc = "Deprecated: Use current.")})
+old_rule = rule(implementation = _impl, doc = "Deprecated: Use new_rule.", attrs = {"number": attr.string(doc="Deprecated: Use count."), "count": attr.int(), "current": attr.string(), "legacy": attr.string(doc = "Deprecated: Use current.")})
+old_macro = macro(implementation = _impl, doc = "Deprecated: Use new_macro.", attrs = {"current": attr.string(), "legacy": attr.string(doc = "Deprecated: Use current.")})
 ''')
     (root / "local").mkdir()
     (root / ".bazelversion").write_text(PIN + "\n")

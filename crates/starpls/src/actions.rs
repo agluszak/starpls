@@ -206,11 +206,14 @@ pub(crate) fn quick_fixes(
     }
     let mut fresh = None;
     for diagnostic in params.context.diagnostics {
+        let unused = diagnostic
+            .message
+            .strip_prefix("Unused load of \"")
+            .and_then(|s| s.strip_suffix('"'));
         if valid
-            && let Some(name) = diagnostic
-                .message
-                .strip_prefix("Unused load of \"")
-                .and_then(|s| s.strip_suffix('"'))
+            && (unused.is_some()
+                || diagnostic.message.starts_with("Deprecated: ")
+                || diagnostic.message.contains("\" is deprecated. "))
         {
             if fresh.is_none() {
                 let Some(id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
@@ -225,10 +228,22 @@ pub(crate) fn quick_fixes(
             }) else {
                 continue;
             };
-            let edits = loads::remove_item(&root, &text, &lines, current.range.range)?;
+            let (title, edits) = if let Some(name) = unused {
+                (
+                    format!("Remove unused load of {name}"),
+                    loads::remove_item(&root, &text, &lines, current.range.range)?,
+                )
+            } else if let Some(name) = snapshot.analysis_snapshot.documented_replacement(current)? {
+                (
+                    format!("Replace with {name}"),
+                    vec![edit(&lines, current.range.range, name)?],
+                )
+            } else {
+                continue;
+            };
             if !edits.is_empty() {
                 fixes.push(action(
-                    format!("Remove unused load of {name}"),
+                    title,
                     CodeActionKind::QUICKFIX,
                     Some(vec![diagnostic]),
                     edits,

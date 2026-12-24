@@ -507,7 +507,10 @@ impl BuiltinFunction {
             }
 
             (None, "macro") => {
-                let mut attrs = None;
+                let mut attrs = RuleAttributes {
+                    attrs: Vec::new(),
+                    expr: None,
+                };
                 let mut doc = None;
                 for (arg, ty) in args {
                     if let Argument::Keyword { name, .. } = arg {
@@ -519,7 +522,7 @@ impl BuiltinFunction {
                             }
                             "attrs" => {
                                 if let TyKind::Dict(_, _, Some(lit)) = ty.kind() {
-                                    attrs = Some(Arc::new(attrs_from_dict_literal(db, lit, true)))
+                                    attrs = attrs_from_dict_literal(db, lit, true);
                                 }
                             }
                             _ => {}
@@ -527,7 +530,18 @@ impl BuiltinFunction {
                     }
                 }
 
-                TyKind::Macro(Macro { attrs, doc })
+                // Use one attribute list for inference, signature help and completion.
+                for (key, attr) in common_attributes_query(db).build(db) {
+                    if matches!(key.as_str(), "name" | "visibility")
+                        && !attrs.attrs.iter().any(|(name, _)| name == key)
+                    {
+                        attrs.attrs.push((key.clone(), Some(attr.clone())));
+                    }
+                }
+                TyKind::Macro(Macro {
+                    attrs: Arc::new(attrs),
+                    doc,
+                })
             }
 
             (None, "use_extension") => {

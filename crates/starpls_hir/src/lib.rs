@@ -329,6 +329,10 @@ pub struct Type {
 }
 
 impl Type {
+    pub fn is_assignable_to(&self, db: &dyn Db, expected: &Type) -> bool {
+        typeck::assign_tys(db, &self.ty, &expected.ty)
+    }
+
     pub fn is_function(&self) -> bool {
         matches!(
             self.ty.kind(),
