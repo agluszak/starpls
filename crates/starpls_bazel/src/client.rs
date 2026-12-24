@@ -121,6 +121,9 @@ pub trait BazelClient: Send + Sync + 'static {
         packages: Option<&BTreeSet<String>>,
         token: Weak<()>,
     ) -> anyhow::Result<Vec<Target>>;
+    fn module_graph(&self, _token: Weak<()>) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!("Module graph unavailable")
+    }
     fn fetch_repo(&self, repo: &str) -> anyhow::Result<()>;
 }
 
@@ -384,6 +387,19 @@ impl BazelClient for BazelCLI {
         Ok(targets)
     }
 
+    fn module_graph(&self, token: Weak<()>) -> anyhow::Result<Vec<u8>> {
+        self.command(
+            [
+                "mod",
+                "graph",
+                "--output=json",
+                "--extension_info=all",
+                "--lockfile_mode=off",
+                "--nofetch",
+            ],
+            Some(token),
+        )
+    }
     fn fetch_repo(&self, repo: &str) -> anyhow::Result<()> {
         self.run_command(["fetch", "--repo", &format!("@@{repo}")])?;
         Ok(())

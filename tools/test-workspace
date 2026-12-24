@@ -368,6 +368,8 @@ def exercise(client):
     client.jump(3, 38, "/ext.bzl")
     client.jump(1, 18, "local+/MODULE.bazel")
     client.jump(4, 17, "generated/BUILD.bazel")
+    assert "my_ext" in {i["label"] for i in client.at("completion", 3, 38)}
+    assert "generated" in {i["label"] for i in client.at("completion", 4, 17)}
     assert "flag_alias" in str(client.at("completion", 5, 0))
     module = client.doc
     client.open("main.bzl")
@@ -387,7 +389,7 @@ def exercise(client):
     assert "environment_group" in str(client.at("completion", 2, 0))
     assert "srcs" in str(client.at("hover", 1, 3))
     client.open("ext.bzl")
-    assert "facts_version" in str(client.at("hover", 9, 15))
+    assert "facts_version" in str(client.at("hover", 7, 15))
     client.open("test.bzl", 'x = Label("//:example")\ny = x\n')
     assert "Label" in str(client.at("hover", 1, 4))
     assert "environment_group" not in str(client.at("completion", 2, 0))
@@ -474,7 +476,7 @@ old_macro = macro(implementation = _impl, doc = "Deprecated: Use new_macro.", at
         'module(name="demo")\nbazel_dep(name="local", version="1.0", repo_name="dep")\nlocal_path_override(module_name="local", path="local")\next = use_extension("//:ext.bzl", "my_ext")\nuse_repo(ext, "generated")\n'
     )
     (root / "ext.bzl").write_text(
-        'def _repo(ctx):\n    ctx.file("BUILD.bazel", \'exports_files(["defs.bzl"])\')\n    ctx.file("defs.bzl", \'def result():\\n    return 17\\n\')\n\nrepo = repository_rule(implementation=_repo)\n\ndef _ext(ctx):\n    repo(name="generated")\n\nmy_ext = module_extension(implementation=_ext)\n'
+        'def _repo(ctx):\n    ctx.file("BUILD.bazel", \'exports_files(["defs.bzl"])\')\n    ctx.file("defs.bzl", \'def result():\\n    return 17\\n\')\n\ndef _ext(ctx):\n    repo(name="generated")\n\nmy_ext = module_extension(implementation=_ext)\n\nrepo = repository_rule(implementation=_repo)\n'
     )
     (root / "main.bzl").write_text(
         'load("@dep//:defs.bzl", "value")\nload("@generated//:defs.bzl", "result")\nx = value() + result()\n'

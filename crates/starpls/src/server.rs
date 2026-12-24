@@ -83,6 +83,7 @@ impl TargetQuery {
 pub(crate) struct Server {
     pub(crate) requests: std::collections::HashMap<lsp_server::RequestId, Arc<()>>,
     pub(crate) scan_cache: Arc<crate::workspace::DiskCache>,
+    pub(crate) module_token: Option<Arc<()>>,
     pub(crate) scan_token: Arc<()>,
     pub(crate) workspace: Arc<crate::workspace::Workspace>,
     pub(crate) deferred_requests: Vec<lsp_server::Request>,
@@ -187,6 +188,7 @@ impl Server {
         let mut server = Server {
             requests: Default::default(),
             scan_cache: Default::default(),
+            module_token: None,
             scan_token: Default::default(),
             deferred_requests: Vec::new(),
             // A cold flag catalog must not occupy all interactive workers.
@@ -235,6 +237,28 @@ impl Server {
         Ok(server)
     }
 
+    pub(crate) fn refresh_modules(&mut self) {
+        let module = Arc::new(());
+        let token = Arc::downgrade(&module);
+        self.module_token = Some(module);
+        let root = self.workspace.root.clone();
+        let client = self.bazel_client.clone();
+        let url = self.config.args.registry_url.clone();
+        self.task_pool_handle.spawn(move || {
+            let mut registry = crate::modules::Registry::load(&root);
+            if let Ok(bytes) = client.module_graph(token.clone())
+                && let Ok(graph) = serde_json::from_slice(&bytes)
+            {
+                registry.graph(&graph);
+            }
+            if let Some(url) = url {
+                registry.remote(&root, &url, &token);
+            }
+            registry.graph_loaded = true;
+            Task::Modules(token, Arc::new(registry))
+        });
+    }
+
     pub(crate) fn rescan(&mut self) {
         if self.workspace.root.as_os_str().is_empty() {
             return;
@@ -260,7 +284,8 @@ impl Server {
             if token.strong_count() != 0 {
                 debug!("scanned {} files in {:?}", entries.len(), start.elapsed());
             }
-            Task::Indexed(token, entries, cache)
+            let registry = crate::modules::Registry::load(&root);
+            Task::Indexed(token, entries, cache, Arc::new(registry))
         });
     }
 

@@ -22,6 +22,7 @@ pub(crate) type Entries = BTreeMap<PathBuf, Arc<Summary>>;
 
 #[derive(Clone)]
 pub(crate) struct Workspace {
+    pub registry: Arc<crate::modules::Registry>,
     pub root: PathBuf,
     pub files: Entries,
     pub ready: bool,
@@ -36,6 +37,7 @@ pub(crate) struct Workspace {
 impl Workspace {
     pub fn new(root: PathBuf) -> Self {
         Self {
+            registry: Default::default(),
             root,
             files: Default::default(),
             ready: false,
@@ -249,6 +251,9 @@ impl Workspace {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Summary {
+    pub configs: Vec<crate::bazelrc::configs::Config>,
+    pub extensions: BTreeMap<String, BTreeSet<String>>,
+    pub repository_rules: BTreeSet<String>,
     pub targets: Vec<Arc<Target>>,
     pub symbols: Vec<Symbol>,
     pub loads: Vec<String>,
@@ -368,7 +373,26 @@ pub(crate) fn scan(root: &Path, ignored: &Exclusions, cancelled: impl Fn() -> bo
 
 // Closed files have no Salsa input. Reuse summaries without retaining their
 // parse trees, and include the package boundary in the cache key.
-pub(crate) type DiskCache = BTreeMap<PathBuf, (std::time::SystemTime, u64, PathBuf, Arc<Summary>)>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    modified: std::time::SystemTime,
+    length: u64,
+    #[cfg(unix)]
+    identity: (u64, i64, i64),
+}
+impl Stamp {
+    fn new(m: std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            modified: m.modified().ok()?,
+            length: m.len(),
+            #[cfg(unix)]
+            identity: (m.ino(), m.ctime(), m.ctime_nsec()),
+        })
+    }
+}
+pub(crate) type DiskCache = BTreeMap<PathBuf, (Stamp, PathBuf, Arc<Summary>)>;
 pub(crate) fn scan_cached(
     root: &Path,
     ignored: &Exclusions,
@@ -393,10 +417,7 @@ pub(crate) fn scan_cached(
         if !entry.file_type().is_file() || !(is_source(path) || crate::bazelrc::is_rc(path)) {
             continue;
         }
-        let stamp = entry
-            .metadata()
-            .ok()
-            .and_then(|m| Some((m.modified().ok()?, m.len())));
+        let stamp = std::fs::metadata(path).ok().and_then(Stamp::new);
         let pkg = if is_build(path) || crate::bazelrc::is_rc(path) {
             path.parent().unwrap().to_owned()
         } else {
@@ -404,12 +425,12 @@ pub(crate) fn scan_cached(
         };
         let summary = previous
             .get(path)
-            .filter(|(time, len, dir, _)| stamp == Some((*time, *len)) && *dir == pkg)
-            .map(|(_, _, _, info)| info.clone())
+            .filter(|(last, dir, _)| stamp == Some(*last) && *dir == pkg)
+            .map(|(_, _, info)| info.clone())
             .or_else(|| summarize(root, path, &std::fs::read_to_string(path).ok()?));
         if let Some(summary) = summary {
-            if let Some((time, len)) = stamp {
-                cache.insert(path.to_owned(), (time, len, pkg, summary.clone()));
+            if let Some(stamp) = stamp {
+                cache.insert(path.to_owned(), (stamp, pkg, summary.clone()));
             }
             files.insert(path.to_owned(), summary);
         }
@@ -488,39 +509,17 @@ pub(crate) fn summarize(root: &Path, path: &Path, text: &str) -> Option<Arc<Summ
             label: format!("//:{}", path.strip_prefix(root).ok()?.display()),
             ..Default::default()
         };
-        let mut continued = false;
-        let mut consumed = 0;
-        for line in text.split_inclusive('\n') {
-            consumed += line.len();
-            let skip = continued;
-            continued = line.trim_end().ends_with('\\');
-            if skip {
-                continue;
+        let commands = crate::bazelrc::syntax::parse(text);
+        info.configs = crate::bazelrc::configs::configs(&commands, &lines, text);
+        for command in commands {
+            if command.config().is_some_and(|name| !name.is_empty()) {
+                let word = &command.words[0];
+                info.symbols.push(Symbol {
+                    name: word.value.clone(),
+                    kind: SymbolKind::KEY,
+                    range: word.range(&lines)?,
+                });
             }
-            let Some(token) = line.split_whitespace().next() else {
-                continue;
-            };
-            let Some((command, name)) = token.split_once(':') else {
-                continue;
-            };
-            if command.is_empty()
-                || !command
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
-                || name.is_empty()
-            {
-                continue;
-            }
-            let offset = consumed - line.len() + line.len() - line.trim_start().len();
-            let span = starpls_syntax::TextRange::at(
-                offset.try_into().ok()?,
-                starpls_syntax::TextSize::of(token),
-            );
-            info.symbols.push(Symbol {
-                name: token.into(),
-                kind: SymbolKind::KEY,
-                range: crate::convert::lsp_range_from_text_range(span, &lines)?,
-            });
         }
         return Some(Arc::new(info));
     }
@@ -573,6 +572,7 @@ pub(crate) fn summarize_parsed(
             info.labels.insert(key);
         }
     }
+    let mut implementations = BTreeMap::<String, Vec<String>>::new();
     for node in syntax.children() {
         if let Some(load) = ast::LoadStmt::cast(node.clone()) {
             if let Some(label) = module(&load, info.package()) {
@@ -611,16 +611,32 @@ pub(crate) fn summarize_parsed(
             info.targets.push(Arc::new(declaration));
             (label, SymbolKind::OBJECT, token.syntax().text_range())
         } else {
+            let Some(name) = binding(node.clone()) else {
+                continue;
+            };
             let (kind, doc) = if let Some(def) = ast::DefStmt::cast(node.clone()) {
                 (SymbolKind::FUNCTION, def.doc().and_then(|s| s.value()))
             } else if let Some(ast::Expression::Call(call)) =
                 ast::AssignStmt::cast(node.clone()).and_then(|a| a.rhs())
             {
                 let kind = match call.callee()?.syntax().text().to_string().as_str() {
-                    "rule" | "repository_rule" => SymbolKind::CLASS,
+                    "rule" => SymbolKind::CLASS,
+                    "repository_rule" => {
+                        info.repository_rules.insert(name.text().to_string());
+                        SymbolKind::CLASS
+                    }
                     "macro" => SymbolKind::METHOD,
                     "provider" => SymbolKind::STRUCT,
-                    "module_extension" => SymbolKind::MODULE,
+                    "module_extension" => {
+                        if let Some(implementation) = starpls_ide::keyword(&call, "implementation")
+                        {
+                            implementations
+                                .entry(implementation.syntax().text().to_string())
+                                .or_default()
+                                .push(name.text().to_string());
+                        }
+                        SymbolKind::MODULE
+                    }
                     _ => SymbolKind::VARIABLE,
                 };
                 let doc = starpls_ide::keyword(&call, "doc").and_then(|e| {
@@ -636,7 +652,6 @@ pub(crate) fn summarize_parsed(
             } else {
                 (SymbolKind::VARIABLE, None)
             };
-            let Some(name) = binding(node) else { continue };
             if let Some(doc) = doc {
                 info.definitions
                     .insert(name.text().to_string(), Arc::from(doc));
@@ -645,6 +660,32 @@ pub(crate) fn summarize_parsed(
         };
         if let Some(range) = crate::convert::lsp_range_from_text_range(span, lines) {
             info.symbols.push(Symbol { name, kind, range });
+        }
+    }
+    // A repository rule can be declared after the extension using it.
+    if !implementations.is_empty() {
+        for def in syntax.children().filter_map(ast::DefStmt::cast) {
+            let Some(names) = def
+                .name()
+                .and_then(|n| implementations.remove(&n.syntax().text().to_string()))
+            else {
+                continue;
+            };
+            let repos: BTreeSet<_> = def
+                .syntax()
+                .descendants()
+                .filter_map(ast::CallExpr::cast)
+                .filter_map(|call| {
+                    let rule = call.callee()?.syntax().text().to_string();
+                    if !info.repository_rules.contains(&rule) {
+                        return None;
+                    }
+                    Some(starpls_ide::target_name(&call)?.value()?.into_string())
+                })
+                .collect();
+            for name in names {
+                info.extensions.insert(name, repos.clone());
+            }
         }
     }
     Some(Arc::new(info))

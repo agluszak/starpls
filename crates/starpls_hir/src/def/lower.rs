@@ -39,6 +39,43 @@ use crate::typeck::FunctionTypeRef;
 use crate::Db;
 use crate::TypeRef;
 
+// Type comments win. Only consume unambiguous primitive names from
+// Google-style Args and Returns sections, leaving prose as documentation.
+fn documented_type(doc: Option<&str>, parameter: Option<&str>) -> Option<TypeRef> {
+    let section = if parameter.is_some() {
+        "Args:"
+    } else {
+        "Returns:"
+    };
+    let mut lines = doc?
+        .lines()
+        .skip_while(|line| line.trim() != section)
+        .skip(1);
+    let value = if let Some(name) = parameter {
+        lines
+            .take_while(|line| !matches!(line.trim(), "Returns:" | "Raises:" | "Examples:"))
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix(name)?
+                    .strip_prefix(" (")?
+                    .split_once("):")
+                    .map(|(ty, _)| ty)
+            })?
+    } else {
+        lines
+            .find(|l| !l.trim().is_empty())?
+            .trim()
+            .split_once(':')?
+            .0
+    };
+    let ty = match value {
+        "str" => "string",
+        "int" | "bool" | "string" | "float" | "None" | "list" | "dict" => value,
+        _ => return None,
+    };
+    Some(TypeRef::Name(Name::from_str(ty), None))
+}
+
 pub(super) fn lower_module(
     db: &dyn Db,
     file: File,
@@ -116,7 +153,8 @@ impl<'a> LoweringContext<'a> {
                     self.db,
                     self.file,
                     name,
-                    spec.map(|spec| spec.1),
+                    spec.map(|spec| spec.1)
+                        .or_else(|| documented_type(doc.as_deref(), None)),
                     doc,
                     ptr.syntax_node_ptr(),
                     params,
@@ -362,6 +400,12 @@ impl<'a> LoweringContext<'a> {
                 doc.lines().find_map(|line| {
                     let line = line.trim().trim_start_matches('*');
                     line.strip_prefix(&prefix)
+                        .or_else(|| {
+                            line.strip_prefix(name)?
+                                .strip_prefix(" (")?
+                                .split_once("):")
+                                .map(|(_, description)| description)
+                        })
                         .map(|stripped| stripped.trim().to_string().into_boxed_str())
                 })
             })
@@ -392,6 +436,8 @@ impl<'a> LoweringContext<'a> {
             let param = match param {
                 ast::Parameter::Simple(param) => {
                     let name = self.lower_name_opt(param.name());
+                    let type_ref =
+                        type_ref.or_else(|| documented_type(doc.as_deref(), Some(name.as_str())));
                     let doc = find_doc(name.as_str());
                     let default = self.lower_expr_maybe(param.default());
 

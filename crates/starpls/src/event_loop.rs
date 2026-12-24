@@ -48,6 +48,11 @@ pub(crate) enum Task {
         std::sync::Weak<()>,
         crate::workspace::Entries,
         crate::workspace::DiskCache,
+        std::sync::Arc<crate::modules::Registry>,
+    ),
+    Modules(
+        std::sync::Weak<()>,
+        std::sync::Arc<crate::modules::Registry>,
     ),
     MappingReady,
     AnalysisRequested(Vec<FileId>),
@@ -199,12 +204,25 @@ impl Server {
             let docs = self.document_manager.read();
             file_ids
                 .into_iter()
+                .filter(|&id| {
+                    if crate::bazelrc::is_rc(&docs.lookup_by_file_id(id))
+                        && let Some(doc) = docs.get(id)
+                        && let crate::document::DocumentSource::Editor(version) = doc.source
+                    {
+                        self.rc_diagnostics(id, version, doc.contents.clone());
+                        return false;
+                    }
+                    true
+                })
                 .filter_map(|id| match docs.get(id)?.source {
                     crate::document::DocumentSource::Editor(version) => Some((id, version)),
                     _ => None,
                 })
                 .collect()
         };
+        if versions.is_empty() {
+            return;
+        }
         let snapshot = self.snapshot();
         self.task_pool_handle.spawn(move || {
             let mut res = Vec::new();
@@ -274,13 +292,21 @@ impl Server {
         if waiting
             || (matches!(
                 req.method.as_str(),
-                "textDocument/rename" | "textDocument/references" | "workspace/symbol"
+                "textDocument/rename"
+                    | "textDocument/references"
+                    | "workspace/symbol"
+                    | "workspace/willRenameFiles"
             ) && !self.workspace.ready)
         {
             self.deferred_requests.push(req);
             return;
         }
         RequestDispatcher::new(req, self)
+            .on::<lsp_types::request::WillRenameFiles>(crate::actions::refactor::will_rename)
+            .on::<lsp_types::request::Formatting>(crate::editor::formatting)
+            .on::<lsp_types::request::InlayHintRequest>(crate::editor::hints)
+            .on::<lsp_types::request::SemanticTokensFullRequest>(crate::editor::tokens)
+            .on::<lsp_types::request::DocumentLinkRequest>(crate::editor::links)
             .on::<extensions::ShowSyntaxTree>(requests::show_syntax_tree)
             .on::<extensions::ShowHir>(requests::show_hir)
             .on::<lsp_types::request::Rename>(crate::actions::rename)
@@ -327,12 +353,20 @@ impl Server {
 
     fn handle_task(&mut self, task: Task) {
         match task {
-            Task::Indexed(token, mut entries, cache) => {
+            Task::Modules(token, registry) => {
+                if token.upgrade().is_some() {
+                    std::sync::Arc::make_mut(&mut self.workspace).registry = registry;
+                }
+            }
+            Task::Indexed(token, mut entries, cache, registry) => {
                 if token.upgrade().is_none() {
                     return;
                 }
                 self.scan_cache = std::sync::Arc::new(cache);
                 let workspace = std::sync::Arc::make_mut(&mut self.workspace);
+                if !workspace.registry.graph_loaded {
+                    workspace.registry = registry;
+                }
                 workspace.disk_loads = entries
                     .iter()
                     .map(|(p, info)| (p.clone(), info.loads.clone()))

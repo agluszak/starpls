@@ -32,8 +32,9 @@ use crate::workspace::is_build;
 use crate::workspace::module;
 
 mod loads;
+pub(crate) mod refactor;
 
-fn source(snapshot: &ServerSnapshot, path: &Path) -> anyhow::Result<String> {
+pub(crate) fn source(snapshot: &ServerSnapshot, path: &Path) -> anyhow::Result<String> {
     let docs = snapshot.document_manager.read();
     if let Some(doc) = docs
         .lookup_by_path_buf(&path.to_owned())
@@ -155,8 +156,34 @@ pub(crate) fn quick_fixes(
     snapshot: &ServerSnapshot,
     params: CodeActionParams,
 ) -> anyhow::Result<Option<CodeActionResponse>> {
-    let uri = params.text_document.uri;
+    let uri = params.text_document.uri.clone();
     let path = convert::path_buf_from_url(&uri)?;
+    if crate::modules::is_module(&path) {
+        let mut fixes = vec![];
+        if params
+            .context
+            .only
+            .as_ref()
+            .is_none_or(|only| only.iter().any(|k| matches!(k.as_str(), "" | "quickfix")))
+            && let Some((title, edit)) =
+                crate::modules::suggestions(snapshot, &path, params.range.start)
+                    .and_then(|r| r.upgrade)
+        {
+            fixes.push(
+                CodeAction {
+                    title,
+                    kind: Some(CodeActionKind::QUICKFIX),
+                    edit: Some(WorkspaceEdit {
+                        changes: Some(HashMap::from([(uri, vec![edit])])),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        return Ok(Some(fixes));
+    }
     let Some(current) = snapshot.workspace.files.get(&path) else {
         return Ok(None);
     };
@@ -190,6 +217,17 @@ pub(crate) fn quick_fixes(
         }
         .into()
     };
+    if valid
+        && (requested("quickfix") || requested("refactor.extract") || requested("refactor.rewrite"))
+    {
+        for fix in refactor::actions(snapshot, &params, &root, &text, &lines, current)? {
+            if let lsp_types::CodeActionOrCommand::CodeAction(c) = &fix
+                && c.kind.as_ref().is_some_and(|k| requested(k.as_str()))
+            {
+                fixes.push(fix);
+            }
+        }
+    }
     if valid && params.context.only.is_some() && requested("source.organizeImports") {
         let edits = loads::organize(&root, &text, &lines)?;
         if !edits.is_empty() {
@@ -233,11 +271,18 @@ pub(crate) fn quick_fixes(
                     format!("Remove unused load of {name}"),
                     loads::remove_item(&root, &text, &lines, current.range.range)?,
                 )
-            } else if let Some(name) = snapshot.analysis_snapshot.documented_replacement(current)? {
-                (
-                    format!("Replace with {name}"),
-                    vec![edit(&lines, current.range.range, name)?],
-                )
+            } else if let Some((name, import)) =
+                snapshot.analysis_snapshot.documented_replacement(current)?
+            {
+                let mut edits = vec![edit(&lines, current.range.range, name.clone())?];
+                if let Some(label) = import {
+                    let pkg = snapshot.workspace.files[&path].package();
+                    let Some(label) = absolute(&label, pkg) else {
+                        continue;
+                    };
+                    edits.push(load_edit(&root, &lines, pkg, &label, &name)?);
+                }
+                (format!("Replace with {name}"), edits)
             } else {
                 continue;
             };
@@ -547,6 +592,9 @@ pub(crate) fn rename(
             bail!("Cannot safely rename {label}: macro or unknown rule attribute")
         }
         Symbol::Target(label) => {
+            if new.starts_with("//") {
+                return refactor::move_target(snapshot, label, &new);
+            }
             if new.is_empty()
                 || new
                     .chars()

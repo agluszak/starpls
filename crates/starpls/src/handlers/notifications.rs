@@ -7,6 +7,9 @@ pub(crate) fn did_open_text_document(
     params: lsp_types::DidOpenTextDocumentParams,
 ) -> anyhow::Result<()> {
     let path = convert::path_buf_from_url(&params.text_document.uri)?;
+    if crate::modules::is_module(&path) && server.module_token.is_none() {
+        server.refresh_modules();
+    }
     server.document_manager.write().open(
         path,
         params.text_document.version,
@@ -62,6 +65,9 @@ pub(crate) fn did_save_text_document(
             .disk_loads
             .insert(path.clone(), loads);
     }
+    if crate::bazelrc::is_rc(&path) && server.module_token.is_some() {
+        server.refresh_modules();
+    }
     if exclusions || !supports_watching(server) {
         server.rescan();
     }
@@ -75,6 +81,9 @@ pub(crate) fn did_save_text_document(
 }
 
 fn invalidate_modules(server: &mut Server) {
+    if server.module_token.is_some() {
+        server.refresh_modules();
+    }
     let external = server.document_manager.read().cached_external_files();
     server.analysis.forget_files(external);
     let ws = std::sync::Arc::make_mut(&mut server.workspace);
@@ -102,7 +111,7 @@ fn supports_watching(server: &Server) -> bool {
 pub(crate) fn initialized(server: &mut Server) -> anyhow::Result<()> {
     if supports_watching(server) {
         let pattern =
-            "**/{.bazelignore,REPO.bazel,BUILD,BUILD.bazel,MODULE.bazel,*.MODULE.bazel,*.bzl,*.bazelrc,.bazelrc,bazelrc,prelude_bazel}";
+            "**/{.bazelignore,REPO.bazel,BUILD,BUILD.bazel,MODULE.bazel,MODULE.bazel.lock,*.MODULE.bazel,*.bzl,*.bazelrc,.bazelrc,bazelrc,prelude_bazel}";
         let options = serde_json::json!({"watchers":[{"globPattern":pattern}]});
         let registration = lsp_types::Registration {
             id: "starpls-bazel-files".into(),
@@ -160,6 +169,13 @@ pub(crate) fn watched_files(
             stale.push(id);
         }
         drop(docs);
+        if path.ends_with("MODULE.bazel.lock") || crate::bazelrc::is_rc(&path) {
+            if server.module_token.is_some() {
+                server.refresh_modules()
+            } else {
+                rescan = true;
+            }
+        }
         if path
             .file_name()
             .and_then(|s| s.to_str())

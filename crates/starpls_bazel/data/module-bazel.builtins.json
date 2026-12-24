@@ -106,7 +106,7 @@
           },
           {
             "name": "repo_name",
-            "type": "string",
+            "type": "string; or None",
             "doc": "The name of the external repo representing this dependency. This is by default the name of the module.",
             "default_value": "''",
             "is_mandatory": false,
@@ -360,7 +360,7 @@
             "name": "compatibility_level",
             "type": "int",
             "doc": "The compatibility level of the module; this should be changed every time a major incompatible change is introduced. This is essentially the \"major version\" of the module in terms of SemVer, except that it's not embedded in the version string itself, but exists as a separate field. Modules with different compatibility levels participate in version resolution as if they're modules with different names, but the final dependency graph cannot contain multiple modules with the same name but different compatibility levels (unless `multiple_version_override` is in effect). See the documentation for more details.",
-            "default_value": "0",
+            "default_value": "-1",
             "is_mandatory": false,
             "is_star_arg": false,
             "is_star_star_arg": false

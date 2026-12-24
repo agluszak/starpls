@@ -33,12 +33,21 @@ with `chmod +x starpls`, and put it on PATH. Configure your editor to launch
 - Starpls and `starpls check` flag duplicate literal names for recognized rules and symbolic macros in BUILD files.
 - Complete an exported symbol from a workspace `.bzl` file to insert a `load()`, or apply the quick fix on an undefined name.
 - Starpls warns about unused imports in BUILD and .bzl files. Apply the quick fix to remove one binding, or add `# @unused` on its line to keep it. Organize Imports sorts and merges adjacent loads, including multiline statements. Comments above or beside an individual binding move with it. Blank lines and comments between statements separate groups. Starpls skips groups with conflicting aliases, formatting directives or ambiguous comments.
-- Calls and keyword arguments marked with an explicit `Deprecated:` section in their documentation show the migration advice at the call site. This works through aliases for resolved functions, rules and symbolic macros. For instructions such as `Deprecated: Use new_name instead.`, Starpls can rename a keyword or switch to an available callable from the same module. It checks keyword names, required arguments and inferred types. Calls using positional or unpacked arguments still show the advice without a replacement edit.
+- Calls and keyword arguments marked with an explicit `Deprecated:` section in their documentation show the migration advice at the call site. This works through aliases for resolved functions, rules and symbolic macros. For instructions such as `Deprecated: Use new_name instead.`, Starpls can rename a keyword or switch to an available callable from the same module. It checks keyword names, required arguments and inferred types. It can add a missing load, including an explicit cross-module replacement such as `Deprecated: Use //pkg:api.bzl%current instead.`. Positional arguments must retain their parameter names. Literal list, tuple and dictionary spreads are checked before offering the edit. Dynamic spreads keep the warning only.
 - Rename a top-level Starlark export or a literal BUILD target across the workspace. Explicit import aliases keep their local spelling. Find References and Rename check label attributes against the live Bazel rule schema. Rename preserves repository prefixes and stops on ambiguous macros.
 - Jump from `bazel_dep`, `use_extension` and `use_repo` to modules, extension definitions and generated repositories. Starpls resolves mappings and fetches missing repositories in the background. Saving a module file invalidates the mapping cache.
 - In `.bazelrc`, type `build:ci --jo` for command-specific completions or hover over a flag for documentation. Starpls reads `help flags-as-proto` from the selected Bazel executable and refreshes the catalog when the worktree's `.bazelversion` changes. Use Bazelisk to follow that pin.
 - Go to definition follows chains of re-exports to the original symbol. If a link is missing or cyclic, navigation stops at the last resolved declaration.
 - A background Bazel query supplements local completions with macro-generated targets. Saving an indexed BUILD file refreshes its package. For shared Starlark edits, Starpls follows indexed local loads and refreshes the affected packages together. Unknown callers and structural changes can trigger a full query. Concurrent edits are coalesced. Local suggestions remain available if Bazel fails.
+
+### Editing with the development server
+
+- Select a literal in a top-level statement to extract a variable. Use code actions on a label to switch between relative and absolute spelling, fix an unambiguous typo or create a missing filegroup. On an unresolved external load, Starpls can suggest a direct dependency when it knows a stable version.
+- To move a self-contained native `filegroup` or `alias`, rename it to `//destination:unchanged_name`. The destination needs a BUILD file. Starpls preserves access from the original package and updates direct label references. Review the diff for visibility of inputs. Moving a .bzl file in a client supporting `workspace/willRenameFiles` also adjusts loads.
+- In MODULE.bazel, complete module names, versions, extension names and generated repositories. Hover over a dependency to compare requested and resolved versions. The graph comes from `bazel mod graph --output=json --extension_info=all --nofetch --lockfile_mode=off` when available. Cached lockfile entries and local declarations still provide suggestions with a cold or incomplete graph.
+- Starpls reads `--registry=file://…` from workspace rc files. For direct dependencies in a trusted HTTPS registry, pass `server --registry_url https://bcr.bazel.build`. This optional lookup uses curl and sends the names of direct dependencies to that registry. Metadata is cached under `$XDG_CACHE_HOME/starpls` or `~/.cache/starpls`. Stable upgrades skip known yanked versions.
+- In rc files, follow imports and named configurations, rename a configuration, or hover to preview its options in command order. Preview follows indexed workspace imports and expands nested configurations. Machine-specific rc files and command-line overrides can change the final invocation.
+- Enable inlay hints in the editor for assignment types and positional parameter names. The server also supplies semantic tokens and document links. For formatting, pass `server --buildifier_path /absolute/path/to/buildifier`. Buildifier receives the buffer on stdin and its filename via `-path`.
 
 ## Type inference
 
@@ -60,7 +69,7 @@ demo = rule(
 )
 ```
 
-Control-flow analysis combines types at branches, narrows optional values after explicit comparisons with `None`, and reports unreachable code. [PEP 484 type comments](https://peps.python.org/pep-0484/#type-comments) can describe helper functions.
+Control-flow analysis narrows union types through comparisons with `None`, truthiness, boolean guards and `type(x)` checks. It tracks exits through `fail()` and joins loop input and back-edge types. The checker infers provider fields, literal dictionary entries, `select` alternatives, depset elements, macro parameters and simple cross-module returns. Typed docstring entries such as `value (int): Count.` under `Args:` and `string: Description.` under `Returns:` supplement explicit annotations. [PEP 484 type comments](https://peps.python.org/pep-0484/#type-comments) can describe helper functions.
 
 ```python
 def example(enabled):
@@ -120,7 +129,8 @@ These features run automatically. Remove the old experimental arguments from edi
         - [x] Relative paths
         - [x] Bazel workspace
     - [x] Bazel external repositories
-    - [ ] Nested local repositories
+    - [x] Nested package roots and mapped local overrides
+    - [ ] Independent module graphs for multiple nested projects in one server
 
 ## Development
 
@@ -163,7 +173,7 @@ server and verifies its version on each supported platform before publishing.
 
 ## Known Issues
 
-- Narrowing currently covers direct equality and inequality checks against `None`. Loops can fall back to a broader type.
+- Loop analysis uses a single back-edge pass. Functions with conditional returns may still need a return annotation.
 - Type checker shows some false positives, especially when the definitions from the builtins proto are incorrect.
     - Because of these two issues, some type checking diagnostics are currently set to display as warnings.
 - External navigation needs a working Bazel module graph. If fetching fails, run `bazel fetch //...` in the workspace to inspect the error.

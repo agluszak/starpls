@@ -99,7 +99,7 @@
             "name": "local",
             "type": "boolean",
             "doc": "Indicate that this rule fetches everything from the local system and should be reevaluated at every fetch.",
-            "default_value": "None",
+            "default_value": "False",
             "is_mandatory": false,
             "is_star_arg": false,
             "is_star_star_arg": false

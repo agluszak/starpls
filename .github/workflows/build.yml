@@ -13,22 +13,16 @@ permissions:
 
 jobs:
   build:
-    runs-on: ${{ matrix.runner }}
+    runs-on: >-
+      ${{ fromJSON('{"linux-amd64":"ubuntu-24.04","linux-aarch64":"ubuntu-24.04-arm",
+        "darwin-amd64":"macos-26-intel","darwin-arm64":"macos-26","windows-amd64":"windows-2025"}')[matrix.platform] }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: ubuntu-24.04
-            platform: linux-amd64
-          - runner: ubuntu-24.04-arm
-            platform: linux-aarch64
-          - runner: macos-26-intel
-            platform: darwin-amd64
-          - runner: macos-26
-            platform: darwin-arm64
-          - runner: windows-2025
-            platform: windows-amd64
-            suffix: .exe
+        platform: >-
+          ${{ fromJSON(github.ref_type == 'tag'
+            && '["linux-amd64","linux-aarch64"]'
+            || '["linux-amd64","linux-aarch64","darwin-amd64","darwin-arm64","windows-amd64"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: bazel-contrib/setup-bazel@0.19.2
@@ -51,12 +45,13 @@ jobs:
         run: |
           tools/test-workspace
           tools/test-index
+          tools/test-ide
       - name: Verify and stage executable
         shell: bash
         env:
-          ASSET: starpls-${{ matrix.platform }}${{ matrix.suffix }}
+          ASSET: starpls-${{ matrix.platform }}${{ runner.os == 'Windows' && '.exe' || '' }}
         run: |
-          binary="bazel-bin/crates/starpls/starpls${{ matrix.suffix }}"
+          binary="bazel-bin/crates/starpls/starpls${{ runner.os == 'Windows' && '.exe' || '' }}"
           version=$("$binary" version)
           echo "$version"
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
@@ -87,10 +82,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           chmod +x release/starpls-*
-          for file in release/starpls-{linux,darwin}-*; do
+          for file in release/starpls-linux-{amd64,aarch64}; do
             cp "$file" starpls
             tar -czf "$file.tar.gz" starpls
           done
-          cp release/starpls-windows-amd64.exe starpls.exe
-          zip release/starpls-windows-amd64.zip starpls.exe
           gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

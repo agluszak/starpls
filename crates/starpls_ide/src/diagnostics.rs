@@ -90,11 +90,19 @@ fn suggested_name(message: &str) -> Option<&str> {
         .and_then(|s| s.strip_suffix('`'))
         .unwrap_or(name);
     let name = name.strip_suffix("()").unwrap_or(name);
-    (!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-        .then_some(name)
+    let ident = name.rsplit_once('%').map_or(name, |(_, n)| n);
+    (!ident.is_empty()
+        && !ident.starts_with(|c: char| c.is_ascii_digit())
+        && ident
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    .then_some(name)
 }
 
-pub(crate) fn replacement(db: &Database, diagnostic: &Diagnostic) -> Option<String> {
+pub(crate) fn replacement(
+    db: &Database,
+    diagnostic: &Diagnostic,
+) -> Option<(String, Option<String>)> {
     use starpls_hir::Name;
     use starpls_hir::ScopeDef;
     if !diagnostic
@@ -105,6 +113,19 @@ pub(crate) fn replacement(db: &Database, diagnostic: &Diagnostic) -> Option<Stri
         return None;
     }
     let suggested = suggested_name(&diagnostic.message)?;
+    let (module, suggested) = match suggested.rsplit_once('%') {
+        Some((label, name))
+            if label.starts_with("//")
+                && label.ends_with(".bzl")
+                && label.contains(':')
+                && !label.contains("..") =>
+        {
+            (Some(label), name)
+        }
+        Some(_) => return None,
+        None => (None, suggested),
+    };
+    let mut import = None;
     let file = db.get_file(diagnostic.range.file_id)?;
     let range = diagnostic.range.range;
     let root = starpls_common::parse(db, file).syntax(db);
@@ -116,23 +137,54 @@ pub(crate) fn replacement(db: &Database, diagnostic: &Diagnostic) -> Option<Stri
     let sema = Semantics::new(db);
     let mut supplied = rustc_hash::FxHashMap::default();
     let mut keyword = false;
+    let mut positional = Vec::new();
     for arg in call.arguments()?.arguments() {
-        let ast::Argument::Keyword(arg) = arg else {
-            return None;
-        };
-        let name = arg.name()?;
-        let key = if name.syntax().text_range() == range {
-            keyword = true;
-            suggested.to_owned()
-        } else {
-            name.name()?.text().to_string()
-        };
-        if supplied.insert(key, arg.expr()?).is_some() {
-            return None;
+        match arg {
+            ast::Argument::Simple(a) => positional.push(a.expr()?),
+            ast::Argument::UnpackedList(a) => match a.expr()? {
+                ast::Expression::List(list) => positional.extend(list.elements()),
+                ast::Expression::Tuple(t) => positional.extend(t.elements()),
+                _ => return None,
+            },
+            ast::Argument::UnpackedDict(a) => {
+                let ast::Expression::Dict(d) = a.expr()? else {
+                    return None;
+                };
+                for entry in d.entries() {
+                    let ast::Expression::Literal(l) = entry.key()? else {
+                        return None;
+                    };
+                    let ast::LiteralKind::String(key) = l.kind() else {
+                        return None;
+                    };
+                    if supplied
+                        .insert(key.value()?.to_string(), entry.value()?)
+                        .is_some()
+                    {
+                        return None;
+                    }
+                }
+            }
+            ast::Argument::Keyword(a) => {
+                let n = a.name()?;
+                let key = if n.syntax().text_range() == range {
+                    keyword = true;
+                    suggested.to_owned()
+                } else {
+                    n.name()?.text().to_string()
+                };
+                if supplied.insert(key, a.expr()?).is_some() {
+                    return None;
+                }
+            }
         }
     }
+    let old_ty = sema.type_of_expr(file, &callee)?;
     let (replacement, ty) = if keyword {
-        (suggested.to_owned(), sema.type_of_expr(file, &callee)?)
+        if module.is_some() {
+            return None;
+        }
+        (suggested.to_owned(), old_ty.clone())
     } else {
         if callee.syntax().text_range() != range {
             return None;
@@ -145,50 +197,98 @@ pub(crate) fn replacement(db: &Database, diagnostic: &Diagnostic) -> Option<Stri
         let [original] = defs.as_slice() else {
             return None;
         };
-        // Match imports by their exported name and resolved module, even when
-        // either binding was aliased locally.
-        let mut matches = scope
-            .names()
-            .filter(|(local, candidate)| match (original, candidate) {
-                (ScopeDef::LoadItem(a), ScopeDef::LoadItem(b))
-                    if b.name(db).as_str() == suggested =>
-                {
-                    let source = |item: &starpls_hir::LoadItem| {
-                        sema.resolve_load_stmt(file, &item.load_stmt(db)?)
-                    };
-                    source(a).is_some_and(|module| Some(module) == source(b))
-                }
-                (ScopeDef::Callable(_), ScopeDef::Callable(_)) => {
-                    local.as_str() == suggested
-                        && original
-                            .syntax_node_ptr(db)
-                            .is_some_and(|ptr| ptr.file == file)
-                        && candidate
-                            .syntax_node_ptr(db)
-                            .is_some_and(|ptr| ptr.file == file)
-                }
-                _ => false,
-            });
-        let (local, candidate) = matches.next()?;
-        if matches.next().is_some()
-            || scope.resolve_name(&local).as_slice() != std::slice::from_ref(&candidate)
-        {
-            return None;
-        }
-        let ty = candidate.ty(db);
+        let origin = if let Some(label) = module {
+            Some((
+                db.load_file(label, file.dialect(db), file.id(db)).ok()??,
+                label.to_owned(),
+            ))
+        } else if let ScopeDef::LoadItem(item) = original {
+            let load = item.load_stmt(db)?;
+            Some((
+                sema.resolve_load_stmt(file, &load)?,
+                ast::String::cast(load.module()?.name()?)?
+                    .value()?
+                    .into_string(),
+            ))
+        } else {
+            None
+        };
+        let mut matches = scope.names().filter(|(local, candidate)| match candidate {
+            ScopeDef::LoadItem(item) if item.name(db).as_str() == suggested => {
+                origin.as_ref().is_some_and(|(source, _)| {
+                    item.load_stmt(db)
+                        .and_then(|load| sema.resolve_load_stmt(file, &load))
+                        == Some(*source)
+                })
+            }
+            ScopeDef::Callable(_)
+                if origin.is_none() && matches!(original, ScopeDef::Callable(_)) =>
+            {
+                local.as_str() == suggested
+                    && candidate
+                        .syntax_node_ptr(db)
+                        .is_some_and(|p| p.file == file)
+            }
+            _ => false,
+        });
+        let (local, ty) = if let Some((local, candidate)) = matches.next() {
+            if matches.next().is_some()
+                || scope.resolve_name(&local).as_slice() != std::slice::from_ref(&candidate)
+            {
+                return None;
+            }
+            (local.as_str().to_owned(), candidate.ty(db))
+        } else {
+            let (source, label) = origin?;
+            if source == file
+                || suggested.starts_with('_')
+                || scope.names().any(|(n, _)| n.as_str() == suggested)
+                || root
+                    .descendants()
+                    .any(|n| ast::Name::can_cast(n.kind()) && n.text() == suggested)
+            {
+                return None;
+            }
+            let exports = sema.scope_for_module(source);
+            let (_, candidate) = exports
+                .exports()
+                .find(|(name, _)| name.as_str() == suggested)?;
+            import = Some(label);
+            (suggested.to_owned(), candidate.ty(db))
+        };
         if !ty.is_callable() || ty.doc(db).is_some_and(|doc| doc.contains("Deprecated:")) {
             return None;
         }
-        (local.as_str().to_owned(), ty)
+        (local, ty)
     };
     if file
         .contents(db)
         .get(std::ops::Range::<usize>::from(range))?
         == replacement
+        && import.is_none()
     {
         return None;
     }
+    if !positional.is_empty()
+        && !(old_ty.is_user_defined_function() && ty.is_user_defined_function())
+    {
+        return None;
+    }
+    let mut positional = positional.into_iter().peekable();
+    let mut old = old_ty.params(db).into_iter();
     for (param, expected) in ty.params(db) {
+        if positional.peek().is_some() {
+            if param.is_args_list(db)
+                || param.is_kwargs_dict(db)
+                || param.name(db)? != old.next()?.0.name(db)?
+                || !sema
+                    .type_of_expr(file, &positional.next()?)?
+                    .is_assignable_to(db, &expected)
+            {
+                return None;
+            }
+            continue;
+        }
         if param.is_args_list(db) || param.is_kwargs_dict(db) || param.is_positional_only(db) {
             continue;
         }
@@ -206,5 +306,5 @@ pub(crate) fn replacement(db: &Database, diagnostic: &Diagnostic) -> Option<Stri
             return None;
         }
     }
-    supplied.is_empty().then_some(replacement)
+    (positional.next().is_none() && supplied.is_empty()).then_some((replacement, import))
 }

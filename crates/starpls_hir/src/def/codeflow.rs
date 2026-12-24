@@ -26,9 +26,9 @@ pub(crate) type FlowNodeId = Id<FlowNode>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FlowNode {
     Start,
-    NoneGuard {
-        name: Name,
-        is_none: bool,
+    Guard {
+        test: ExprId,
+        positive: bool,
         antecedent: FlowNodeId,
     },
     Assign {
@@ -127,15 +127,30 @@ impl<'a> CodeFlowLoweringContext<'a> {
                 self.lower_expr(*test);
 
                 let pre_if_node = self.curr_node;
-                let else_node = if let Some((name, is_none)) = self.none_guard(*test) {
-                    self.curr_node = self.new_flow_node(FlowNode::NoneGuard {
-                        name: name.clone(),
-                        is_none,
+                use starpls_syntax::ast::BinaryOp;
+                use starpls_syntax::ast::CmpOp;
+                use starpls_syntax::ast::UnaryOp;
+                let else_node = if matches!(
+                    self.module[*test],
+                    Expr::Name { .. }
+                        | Expr::Paren { .. }
+                        | Expr::Unary {
+                            op: Some(UnaryOp::Not),
+                            ..
+                        }
+                        | Expr::Binary {
+                            op: Some(BinaryOp::Cmp(CmpOp::Eq | CmpOp::Ne) | BinaryOp::Logic(_)),
+                            ..
+                        }
+                ) {
+                    self.curr_node = self.new_flow_node(FlowNode::Guard {
+                        test: *test,
+                        positive: true,
                         antecedent: pre_if_node,
                     });
-                    self.new_flow_node(FlowNode::NoneGuard {
-                        name,
-                        is_none: !is_none,
+                    self.new_flow_node(FlowNode::Guard {
+                        test: *test,
+                        positive: false,
                         antecedent: pre_if_node,
                     })
                 } else {
@@ -230,36 +245,6 @@ impl<'a> CodeFlowLoweringContext<'a> {
             }
 
             _ => {}
-        }
-    }
-
-    fn none_guard(&self, test: ExprId) -> Option<(Name, bool)> {
-        use starpls_syntax::ast::BinaryOp;
-        use starpls_syntax::ast::CmpOp;
-
-        use crate::def::Literal;
-        let Expr::Binary {
-            lhs,
-            rhs,
-            op: Some(BinaryOp::Cmp(op @ (CmpOp::Eq | CmpOp::Ne))),
-        } = &self.module[test]
-        else {
-            return None;
-        };
-        match (&self.module[*lhs], &self.module[*rhs]) {
-            (
-                Expr::Name { name },
-                Expr::Literal {
-                    literal: Literal::None,
-                },
-            )
-            | (
-                Expr::Literal {
-                    literal: Literal::None,
-                },
-                Expr::Name { name },
-            ) => Some((name.clone(), matches!(op, CmpOp::Eq))),
-            _ => None,
         }
     }
 

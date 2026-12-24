@@ -568,10 +568,7 @@ impl TyContext<'_> {
             } => {
                 let receiver_ty = self.infer_expr(file, *dot_expr);
                 match receiver_ty.kind() {
-                    TyKind::Unknown
-                    | TyKind::Unbound
-                    | TyKind::Any
-                    | TyKind::ProviderInstance(Provider::Custom(_)) => self.unknown_ty(),
+                    TyKind::Unknown | TyKind::Unbound | TyKind::Any => self.unknown_ty(),
                     _ => {
                         if field.is_missing() {
                             return self.unknown_ty();
@@ -650,7 +647,16 @@ impl TyContext<'_> {
                         return self.set_expr_type(file, expr, return_ty);
                     }
                     TyKind::List(ty) => (&int_ty, ty, "list"),
-                    TyKind::Dict(key_ty, value_ty, _) => (key_ty, value_ty, "dict"),
+                    TyKind::Dict(key_ty, value_ty, literal) => {
+                        if let TyKind::String(Some(key)) = index_ty.kind()
+                            && let Some(lit) = literal
+                            && let Some((_, value)) =
+                                lit.known_keys.iter().rev().find(|(k, _)| k == key)
+                        {
+                            return self.set_expr_type(file, expr, value.clone().normalize());
+                        }
+                        (key_ty, value_ty, "dict")
+                    }
                     TyKind::String(_) => (&int_ty, &string_ty, "string"),
                     TyKind::Bytes => (&int_ty, &int_ty, "bytes"),
                     TyKind::Range => (&int_ty, &int_ty, "range"),
@@ -866,6 +872,30 @@ impl TyContext<'_> {
                         def.func()
                             .ret_type_ref(db)
                             .map(|type_ref| resolve_type_ref(self, &type_ref, def.stmt()).0)
+                            .or_else(|| {
+                                let stmt = def.stmt()?;
+                                let body = module;
+                                let Stmt::Def { stmts, .. } = &body[stmt.value] else {
+                                    return None;
+                                };
+                                let Stmt::Return { expr: Some(expr) } = body[*stmts.last()?] else {
+                                    return None;
+                                };
+                                if stmts.iter().take(stmts.len() - 1).any(|s| {
+                                    matches!(
+                                        body[*s],
+                                        Stmt::Return { .. } | Stmt::If { .. } | Stmt::For { .. }
+                                    )
+                                }) {
+                                    return None;
+                                }
+                                if !self.cx.inferring_returns.insert(stmt) {
+                                    return None;
+                                }
+                                let ty = self.infer_expr(stmt.file, expr);
+                                self.cx.inferring_returns.remove(&stmt);
+                                Some(ty.normalize())
+                            })
                             .unwrap_or_else(|| self.unknown_ty())
                     }
                     TyKind::IntrinsicFunction(func, subst) => {
@@ -994,6 +1024,13 @@ impl TyContext<'_> {
                             self.add_expr_diagnostic_error(file, expr, message);
                         }
 
+                        if func.name(db).as_str() == "to_list"
+                            && let Expr::Dot { expr: receiver, .. } = &curr_module[*callee]
+                            && let TyKind::BuiltinType(_, Some(TyData::Depset(element))) =
+                                self.infer_expr(file, *receiver).kind()
+                        {
+                            return self.set_expr_type(file, expr, Ty::list(element.clone()));
+                        }
                         func.maybe_unique_ret_type(self, file, expr, args_with_ty)
                             .unwrap_or_else(|| {
                                 resolve_type_ref(self, func.ret_type_ref(db), None).0
@@ -1048,7 +1085,20 @@ impl TyContext<'_> {
                         self.none_ty()
                     }
                     TyKind::Provider(provider) | TyKind::ProviderRawConstructor(_, provider) => {
-                        TyKind::ProviderInstance(provider.clone()).intern()
+                        let mut instance = provider.clone();
+                        if let Provider::Custom(info) = &mut instance
+                            && let Some(fields) = &mut Arc::make_mut(info).fields
+                        {
+                            for (arg, ty) in args_with_ty {
+                                if let Argument::Keyword { name, .. } = arg
+                                    && let Some(field) =
+                                        fields.fields.iter_mut().find(|f| &f.name == name)
+                                {
+                                    field.ty = Some(ty.clone().normalize());
+                                }
+                            }
+                        }
+                        TyKind::ProviderInstance(instance).intern()
                     }
                     TyKind::Tag(tag_class) => {
                         // TODO(withered-magic): Much of this logic is duplicated from handling `TyKind::Rule` above.
@@ -1396,7 +1446,12 @@ impl TyContext<'_> {
                 self.bool_ty()
             }
             BinaryOp::Logic(LogicOp::Or) => match (lhs_kind, rhs_kind) {
-                // TODO(withered-magic): Strip None from optional types once we implement narrowing.
+                (TyKind::Union(tys), _) => Ty::union(
+                    tys.iter()
+                        .filter(|ty| !matches!(ty.kind(), TyKind::None))
+                        .cloned()
+                        .chain(std::iter::once(rhs.clone())),
+                ),
                 (TyKind::Bool(Some(lhs)), TyKind::Bool(Some(rhs))) => {
                     TyKind::Bool(Some(*lhs || *rhs)).intern()
                 }
@@ -1727,6 +1782,91 @@ impl TyContext<'_> {
 
     /// Returning `None` here means that code-flow analysis failed and that a fallback type should
     /// be returned instead.
+    fn narrow(
+        &mut self,
+        file: File,
+        name: &Name,
+        test: ExprId,
+        positive: bool,
+        previous: Ty,
+    ) -> Ty {
+        use starpls_syntax::ast::CmpOp;
+        let db = self.db;
+        let m = module(db, file);
+        let matches_name = |id: ExprId| matches!(&m[id],Expr::Name{name:n} if n==name);
+        let (kind, keep) = match &m[test] {
+            Expr::Paren { expr } => return self.narrow(file, name, *expr, positive, previous),
+            Expr::Unary {
+                op: Some(UnaryOp::Not),
+                expr,
+            } => return self.narrow(file, name, *expr, !positive, previous),
+            Expr::Binary {
+                op: Some(BinaryOp::Logic(op)),
+                lhs,
+                rhs,
+            } if matches!((op, positive), (LogicOp::And, true) | (LogicOp::Or, false)) => {
+                let ty = self.narrow(file, name, *lhs, positive, previous);
+                return self.narrow(file, name, *rhs, positive, ty);
+            }
+            Expr::Name { .. } if positive && matches_name(test) => ("NoneType", false),
+            Expr::Binary {
+                op: Some(BinaryOp::Cmp(op @ (CmpOp::Eq | CmpOp::Ne))),
+                lhs,
+                rhs,
+            } => {
+                let keep = positive == matches!(op, CmpOp::Eq);
+                let mut kind = None;
+                for (left, right) in [(*lhs, *rhs), (*rhs, *lhs)] {
+                    match (&m[left], &m[right]) {
+                        (
+                            _,
+                            Expr::Literal {
+                                literal: Literal::None,
+                            },
+                        ) if matches_name(left) => kind = Some("NoneType"),
+                        (
+                            Expr::Call { callee, args },
+                            Expr::Literal {
+                                literal: Literal::String(s),
+                            },
+                        ) if matches!(&m[*callee],Expr::Name{name:n} if n.as_str()=="type")
+                            && matches!(args.as_ref(),[Argument::Simple{expr}] if matches_name(*expr))
+                            && matches!(
+                                self.infer_expr(file, *callee).kind(),
+                                TyKind::IntrinsicFunction(..) | TyKind::BuiltinFunction(_)
+                            ) =>
+                        {
+                            kind = Some(s.value(db))
+                        }
+                        _ => {}
+                    }
+                }
+                let Some(kind) = kind else { return previous };
+                (kind, keep)
+            }
+            _ => return previous,
+        };
+        let matches = |t: &Ty| {
+            matches!(
+                (kind, t.kind()),
+                ("NoneType", TyKind::None)
+                    | ("string", TyKind::String(_))
+                    | ("int", TyKind::Int(_))
+                    | ("bool", TyKind::Bool(_))
+                    | ("float", TyKind::Float)
+                    | ("dict", TyKind::Dict(..))
+                    | ("list", TyKind::List(_))
+                    | ("tuple", TyKind::Tuple(_))
+            )
+        };
+        if let TyKind::Union(types) = previous.kind()
+            && types.iter().any(matches)
+        {
+            return Ty::union(types.iter().filter(|t| matches(t) == keep).cloned());
+        }
+        previous
+    }
+
     fn infer_ref_from_flow_node(
         &mut self,
         cfg: &CodeFlowGraph,
@@ -1747,15 +1887,11 @@ impl TyContext<'_> {
             let curr_node = &cfg.flow_nodes[curr_node_id];
             let curr_node_ty = match &curr_node {
                 FlowNode::Start => start_ty.clone(),
-                FlowNode::NoneGuard {
-                    name: guarded,
-                    is_none,
+                FlowNode::Guard {
+                    test,
+                    positive,
                     antecedent,
                 } => {
-                    if name != guarded {
-                        curr_node_id = *antecedent;
-                        continue;
-                    }
                     let previous = self.infer_ref_from_flow_node(
                         cfg,
                         file,
@@ -1764,18 +1900,7 @@ impl TyContext<'_> {
                         start_ty,
                         *antecedent,
                     )?;
-                    if let TyKind::Union(members) = previous.kind()
-                        && members.iter().any(|ty| matches!(ty.kind(), TyKind::None))
-                    {
-                        Ty::union(
-                            members
-                                .iter()
-                                .filter(|ty| matches!(ty.kind(), TyKind::None) == *is_none)
-                                .cloned(),
-                        )
-                    } else {
-                        previous
-                    }
+                    self.narrow(file, name, *test, *positive, previous)
                 }
                 FlowNode::Assign {
                     expr,
@@ -1817,7 +1942,46 @@ impl TyContext<'_> {
                     }
                     Ty::union(antecedent_tys.into_iter())
                 }
-                FlowNode::Loop { .. } => break 'outer None, // TODO(withered-magic): Correctly handle loops.
+                FlowNode::Loop { antecedents } => {
+                    // Seed the back edge with the pre-loop type. Include zero iterations.
+                    let initial = self.infer_ref_from_flow_node(
+                        cfg,
+                        file,
+                        execution_scope,
+                        name,
+                        start_ty,
+                        *antecedents.first()?,
+                    )?;
+                    self.cache_ref_type_at_flow_node(
+                        file,
+                        execution_scope,
+                        name,
+                        curr_node_id,
+                        Some(initial.clone()),
+                    );
+                    let mut types = vec![initial];
+                    for node in antecedents.iter().skip(1) {
+                        if let Some(ty) = self.infer_ref_from_flow_node(
+                            cfg,
+                            file,
+                            execution_scope,
+                            name,
+                            start_ty,
+                            *node,
+                        ) {
+                            types.push(ty);
+                        }
+                    }
+                    let merged = Ty::union(types.into_iter());
+                    self.cache_ref_type_at_flow_node(
+                        file,
+                        execution_scope,
+                        name,
+                        curr_node_id,
+                        Some(merged.clone()),
+                    );
+                    merged
+                }
                 FlowNode::Call { expr, antecedent } => {
                     let ty = self.infer_expr(file, *expr);
                     if matches!(ty.kind(), TyKind::Never) {
@@ -1847,7 +2011,7 @@ impl TyContext<'_> {
             true
         } else {
             match &cfg.flow_nodes[from_node] {
-                FlowNode::NoneGuard { antecedent, .. } | FlowNode::Assign { antecedent, .. } => {
+                FlowNode::Guard { antecedent, .. } | FlowNode::Assign { antecedent, .. } => {
                     self.exists_flow_path(cfg, file, *antecedent, to_node)
                 }
                 FlowNode::Branch { antecedents } => antecedents
@@ -2211,15 +2375,34 @@ impl TyContext<'_> {
 
     fn infer_param_from_rule_usage(&mut self, file: File, param: ParamId) -> Option<Ty> {
         let module = module(self.db, file);
-        let name = match module[module.param_to_def_stmt.get(&param)?.0] {
-            Stmt::Def { func, .. } if func.params(self.db).len() == 1 => func.name(self.db),
-            _ => return None,
+        let (stmt, index) = *module.param_to_def_stmt.get(&param)?;
+        let Stmt::Def { func, .. } = module[stmt] else {
+            return None;
         };
-        match self
-            .infer_expr(file, *module.call_expr_with_impl_fn.get(&name)?)
-            .kind()
-        {
-            TyKind::Rule(rule) => {
+        let call = *module.call_expr_with_impl_fn.get(&func.name(self.db))?;
+        let Expr::Call { callee, .. } = &module[call] else {
+            return None;
+        };
+        let db = self.db;
+        let types = builtin_types(db, file.dialect(db)).types(db);
+        if let TyKind::BuiltinFunction(f) = self.infer_expr(file, *callee).kind() {
+            match (f.name(db).as_str(), index) {
+                ("aspect", 0) => return Some(Ty::target()),
+                ("aspect", 1) => return types.get("ctx").cloned(),
+                ("transition", 0) => {
+                    return Some(TyKind::Dict(self.string_ty(), self.unknown_ty(), None).intern())
+                }
+                ("transition", 1) => return Some(TyKind::Struct(None).intern()),
+                ("module_extension", 0) => return types.get("module_ctx").cloned(),
+                _ => {}
+            }
+        }
+        match self.infer_expr(file, call).kind() {
+            TyKind::Macro(m) => m
+                .attrs()
+                .find(|(name, _)| *name == module[param].name())
+                .map(|(_, a)| a.expected_ty()),
+            TyKind::Rule(rule) if index == 0 => {
                 let ty = builtin_types(self.db, file.dialect(self.db))
                     .types(self.db)
                     .get(match rule.kind {

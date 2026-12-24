@@ -462,7 +462,7 @@ foo.b$0ar
 "#,
             expect![[r#"
                 ```python
-                (field) bar: Unknown
+                (field) bar: string
                 ```
                 The bar field  
             "#]],

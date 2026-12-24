@@ -53,8 +53,10 @@ pub use crate::signature_help::SignatureInfo;
 mod completions;
 mod diagnostics;
 mod document_symbols;
+mod editor;
 mod find_references;
 mod goto_definition;
+pub use editor::Hint;
 mod hover;
 mod line_index;
 mod show_hir;
@@ -459,7 +461,10 @@ impl AnalysisSnapshot {
         })
     }
 
-    pub fn documented_replacement(&self, diagnostic: &Diagnostic) -> Cancellable<Option<String>> {
+    pub fn documented_replacement(
+        &self,
+        diagnostic: &Diagnostic,
+    ) -> Cancellable<Option<(String, Option<String>)>> {
         self.query(|db| diagnostics::replacement(db, diagnostic))
     }
 

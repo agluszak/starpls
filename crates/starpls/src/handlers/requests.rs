@@ -114,6 +114,12 @@ pub(crate) fn completion(
     params: lsp_types::CompletionParams,
 ) -> anyhow::Result<Option<lsp_types::CompletionResponse>> {
     let path = path_buf_from_url(&params.text_document_position.text_document.uri)?;
+    if let Some(result) =
+        crate::modules::suggestions(snapshot, &path, params.text_document_position.position)
+        && !result.items.is_empty()
+    {
+        return Ok(Some(result.items.into()));
+    }
     let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
     let line_index = try_opt!(snapshot.analysis_snapshot.line_index(file_id)?);
     let pos = try_opt!(convert::text_size_from_lsp_position(
@@ -245,6 +251,15 @@ pub(crate) fn hover(
     params: lsp_types::HoverParams,
 ) -> anyhow::Result<Option<lsp_types::Hover>> {
     let path = path_buf_from_url(&params.text_document_position_params.text_document.uri)?;
+    if let Some(hover) = crate::modules::suggestions(
+        snapshot,
+        &path,
+        params.text_document_position_params.position,
+    )
+    .and_then(|r| r.hover)
+    {
+        return Ok(Some(hover));
+    }
     let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
     let pos = try_opt!(convert::text_size_from_lsp_position(
         snapshot,

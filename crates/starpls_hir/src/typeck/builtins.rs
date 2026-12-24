@@ -196,6 +196,49 @@ impl BuiltinFunction {
                 .map(|parent_type| parent_type.as_str()),
             self.name(db).as_str(),
         ) {
+            (None, "select") => {
+                let (_, values) = args.next()?;
+                let TyKind::Dict(_, common, known) = values.kind() else {
+                    return None;
+                };
+                return Some(match known {
+                    Some(literal) if !literal.known_keys.is_empty() => {
+                        Ty::union(literal.known_keys.iter().map(|(_, v)| v.clone()))
+                    }
+                    _ => common.clone(),
+                });
+            }
+            (None, "depset") => {
+                let mut elements = vec![];
+                for (arg, ty) in args {
+                    if let TyKind::List(element) = ty.kind() {
+                        if matches!(arg,Argument::Keyword{name,..} if name.as_str()=="transitive") {
+                            if let TyKind::BuiltinType(_, Some(crate::typeck::TyData::Depset(t))) =
+                                element.kind()
+                            {
+                                elements.push(t.clone());
+                            }
+                        } else if !element.is_unknown() {
+                            elements.push(element.clone());
+                        }
+                    }
+                }
+                if elements.is_empty() {
+                    return None;
+                }
+                let base = builtin_types(db, file.dialect(db))
+                    .types(db)
+                    .get("depset")?;
+                let TyKind::BuiltinType(base, _) = base.kind() else {
+                    return None;
+                };
+                TyKind::BuiltinType(
+                    *base,
+                    Some(crate::typeck::TyData::Depset(Ty::union(
+                        elements.into_iter(),
+                    ))),
+                )
+            }
             (None, "struct") => {
                 let fields = args
                     .filter_map(|(arg, ty)| match arg {
@@ -225,6 +268,31 @@ impl BuiltinFunction {
                                 }
                             }
                             "fields" => {
+                                if let Argument::Keyword { expr, .. } = arg
+                                    && let crate::def::Expr::List { exprs } =
+                                        &crate::module(db, file)[*expr]
+                                {
+                                    let module = crate::module(db, file);
+                                    fields = Some(CustomProviderFields {
+                                        expr: Some(InFile { file, value: *expr }),
+                                        fields: exprs
+                                            .iter()
+                                            .filter_map(|id| {
+                                                let crate::def::Expr::Literal {
+                                                    literal: crate::def::Literal::String(s),
+                                                } = &module[*id]
+                                                else {
+                                                    return None;
+                                                };
+                                                Some(ProviderField {
+                                                    name: Name::from_str(s.value(db)),
+                                                    ty: None,
+                                                    doc: None,
+                                                })
+                                            })
+                                            .collect(),
+                                    });
+                                }
                                 if let TyKind::Dict(_, _, Some(lit)) = ty.kind() {
                                     fields = Some(CustomProviderFields {
                                         expr: lit.expr,
@@ -235,6 +303,7 @@ impl BuiltinFunction {
                                                 let name = &key.value(db);
                                                 if !name.is_empty() {
                                                     Some(ProviderField {
+                                                        ty: None,
                                                         name: Name::from_str(key.value(db)),
                                                         doc: match value.kind() {
                                                             TyKind::String(Some(s)) => Some(
@@ -300,6 +369,10 @@ impl BuiltinFunction {
                         .unwrap_or_default();
 
                     let provider = Provider::Custom(Arc::new(CustomProvider {
+                        origin: InFile {
+                            file,
+                            value: call_expr,
+                        },
                         name: provider_name,
                         doc,
                         fields,
@@ -323,6 +396,10 @@ impl BuiltinFunction {
                         .as_ref()
                         .map(|name| Name::from_str(name.text()));
                     TyKind::Provider(Provider::Custom(Arc::new(CustomProvider {
+                        origin: InFile {
+                            file,
+                            value: call_expr,
+                        },
                         name,
                         doc,
                         fields,

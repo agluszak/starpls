@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""Exercise the editor LSP requests with local fixtures."""
+
+import json
+import os
+import runpy
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+api = runpy.run_path(str(Path(__file__).with_name("test-workspace")))
+signal.alarm(180)
+
+
+def exercise(c):
+    root = c.root
+    c.request("initialize", rootUri=root.as_uri(), capabilities={})
+    c.send("initialized", {})
+
+    def request(method, **params):
+        return c.request("textDocument/" + method, textDocument=c.doc, **params)
+
+    def actions(line, start, end):
+        return request(
+            "codeAction",
+            range={
+                "start": {"line": line, "character": start},
+                "end": {"line": line, "character": end},
+            },
+            context={"diagnostics": []},
+        )
+
+    def wait_diagnostics(fragment):
+        deadline = time.monotonic() + 15
+        while fragment not in str(c.diagnostics.get(c.doc["uri"])):
+            assert time.monotonic() < deadline, c.diagnostics
+            request("documentSymbol")
+            time.sleep(0.04)
+
+    c.request("workspace/symbol", query="helper")
+    c.open("BUILD")
+    links = request("documentLink")
+    assert any(link["target"].endswith("defs.bzl") for link in links), links
+    tokens = request("semanticTokens/full")["data"]
+    assert tokens and len(tokens) % 5 == 0
+    hints = request(
+        "inlayHint",
+        range={
+            "start": {"line": 0, "character": 0},
+            "end": {"line": 4, "character": 0},
+        },
+    )
+    assert any(h["label"] == "value:" for h in hints), hints
+    assert any(h["kind"] == 1 for h in hints), hints
+    assert "Extract variable" in str(actions(1, 11, 13))
+    assert "absolute label" in str(actions(3, 31, 31))
+    change = c.request(
+        "workspace/willRenameFiles",
+        files=[
+            {
+                "oldUri": (root / "defs.bzl").as_uri(),
+                "newUri": (root / "util.bzl").as_uri(),
+            }
+        ],
+    )
+    assert change["changes"][c.doc["uri"]][0]["newText"] == ":util.bzl", change
+    # Rebinding the native rule would change what the moved call does.
+    seq = next(c.ids)
+    c.send(
+        "textDocument/rename",
+        {
+            "textDocument": c.doc,
+            "position": {"line": 4, "character": 17},
+            "newName": "//shadowed:bar",
+        },
+        id=seq,
+    )
+    c.response(seq, expected_error=-32803)
+    move = request(
+        "rename", position={"line": 4, "character": 17}, newName="//next:bar"
+    )
+    assert "//:__pkg__" in str(move), move
+    assert "//next:bar" in str(move) and len(move["changes"]) == 2, move
+    if os.getenv("BUILDIFIER"):
+        formatted = request("formatting", options={"insertSpaces": True, "tabSize": 4})
+        assert 'name = "bar"' in formatted[0]["newText"], formatted
+    c.open(
+        "typing.bzl",
+        'load(":defs.bzl","factory")\nx = factory()\ns = x["s"]\ny = s\nInfo = provider(fields=["field"])\nf = Info(field = "str").field\nz = f\n',
+    )
+    assert "string" in str(c.at("hover", 3, 4)), c.at("hover", 3, 4)
+    assert "string" in str(c.at("hover", 6, 4)), c.at("hover", 6, 4)
+    c.open(
+        "contexts.bzl",
+        '''def guard(x):
+    # type: (string | int | None) -> None
+    if x and type(x) == "string":
+        print(x)
+    if x == None:
+        fail("bad")
+    print(x)
+
+def documented(value):
+    """Test docs.
+
+    Args:
+        value (int): Count.
+
+    Returns:
+        string: Description.
+    """
+    return str(value)
+
+def _macro(name, visibility, count):
+    print(count)
+
+my_macro = macro(implementation = _macro, attrs = {"count": attr.int()})
+
+def _aspect(target, ctx):
+    print(target)
+    print(ctx)
+
+my_aspect = aspect(implementation=_aspect)
+
+def _transition(settings, attr):
+    print(settings)
+    print(attr)
+
+my_transition = transition(implementation=_transition, inputs=[], outputs=[])
+
+def _rule(ctx):
+    tool = ctx.toolchains["//:my_type"]
+    print(tool)
+
+my_rule = rule(implementation=_rule)
+items = depset(["hi"]).to_list()
+choice = select({"//conditions:default": 1, "//:x": "text"})
+doc = documented(2)
+''',
+    )
+    for line, col, expected in [
+        (3, 14, "x: string"),
+        (6, 10, "x: string | int"),
+        (20, 11, "count: int"),
+        (25, 11, "target: Target"),
+        (26, 11, "ctx: ctx"),
+        (31, 11, "settings: dict[string, Unknown]"),
+        (32, 11, "attr: struct"),
+        (38, 11, "tool: ToolchainInfo"),
+        (41, 2, "items: list[string]"),
+        (42, 2, "choice: int | string"),
+        (43, 2, "doc: string"),
+    ]:
+        result = c.at("hover", line, col)
+        assert expected + "\n" in result["contents"]["value"], result
+    c.open(
+        "legacy_caller.bzl",
+        'load(":legacy.bzl","old")\nx = old(1)\ny = old(*[2])\nz = old(**{"value":3})\n',
+    )
+    wait_diagnostics("Deprecated:")
+    issues = [d for d in c.diagnostics[c.doc["uri"]] if "Deprecated:" in d["message"]]
+    assert len(issues) == 3, issues
+    for issue in issues:
+        fixes = request(
+            "codeAction", range=issue["range"], context={"diagnostics": [issue]}
+        )
+        assert "Replace with fresh" in str(fixes) and "//:fresh.bzl" in str(fixes), (
+            fixes
+        )
+    c.open("missing.bzl", 'load("@testlib//:defs.bzl","lib")\n')
+    assert "Add bazel_dep for testlib 1.10" in str(actions(0, 10, 10)), actions(
+        0, 10, 10
+    )
+    c.open(
+        "MODULE.bazel",
+        'module(name="demo")\nbazel_dep(name="testlib",version="1.2")\ninclude(":more.MODULE.bazel")\n',
+    )
+    versions = c.at("completion", 1, 35)
+    assert "1.10" in str(versions) and "Yanked" in str(versions), versions
+    assert "Requested 1.2" in str(c.at("hover", 1, 35)), c.at("hover", 1, 35)
+    assert "Upgrade testlib to 1.10" in str(actions(1, 35, 35)), actions(1, 35, 35)
+    assert "more.MODULE.bazel" in str(request("documentLink")), request("documentLink")
+    c.open(".bazelrc")
+    assert "extra.bazelrc" in str(request("documentLink"))
+    assert "extra.bazelrc" in str(c.at("definition", 0, 15))
+    assert "extra.bazelrc" in str(c.at("definition", 1, 22))
+    assert "--jobs=2" in str(c.at("hover", 1, 22))
+    assert (
+        len(
+            request(
+                "references",
+                position={"line": 1, "character": 22},
+                context={"includeDeclaration": True},
+            )
+        )
+        == 2
+    )
+    assert (
+        len(
+            request("rename", position={"line": 1, "character": 22}, newName="fast")[
+                "changes"
+            ]
+        )
+        == 2
+    )
+    edit = next(
+        i["textEdit"] for i in c.at("completion", 1, 20) if i["label"] == "base"
+    )
+    assert edit["range"] == {
+        "start": {"line": 1, "character": 19},
+        "end": {"line": 1, "character": 23},
+    }, edit
+    wait_diagnostics("Configuration cycle")
+    wait_diagnostics("Unknown flag")
+    c.request("shutdown")
+    c.send("exit", {})
+    return move
+
+
+with tempfile.TemporaryDirectory(prefix="starpls-ide-") as directory:
+    root = Path(directory)
+    (root / "next").mkdir(exist_ok=True)
+    (root / "next/BUILD").write_text("")
+    (root / "shadowed").mkdir()
+    (root / "shadowed/BUILD").write_text("filegroup = alias\n")
+    (root / "legacy.bzl").write_text(
+        'def old(value):\n    """Deprecated: Use //:fresh.bzl%fresh instead."""\n    return value\n'
+    )
+    (root / "fresh.bzl").write_text("def fresh(value):\n    return value\n")
+    (root / "legacy_caller.bzl").write_text("")
+    (root / "missing.bzl").write_text("")
+    (root / "more.MODULE.bazel").write_text("")
+    (root / "unrelated.bazelrc").write_text("build:base --jobs=5\n")
+    registry = root / "registry"
+    mod = registry / "modules/testlib"
+    mod.mkdir(exist_ok=True, parents=True)
+    (mod / "metadata.json").write_text(
+        json.dumps(
+            {
+                "versions": ["1.2", "1.10", "2.0"],
+                "yanked_versions": {"2.0": "broken"},
+                "homepage": "https://example.org",
+            }
+        )
+    )
+    (root / "MODULE.bazel").write_text('module(name="demo")\n')
+    (root / "defs.bzl").write_text(
+        'def helper(value):\n    return value\n\ndef factory():\n    return {"s":"abc","n":1}\n'
+    )
+    (root / "BUILD").write_text(
+        'load(":defs.bzl","helper")\nx = helper(42)\ny = 123\nfilegroup(name="foo", srcs=[":bar"])\nfilegroup(name="bar")\n'
+    )
+    (root / ".bazelrc").write_text(
+        'import %workspace%/extra.bazelrc\nbuild:ci --config="base"\nbuild:loop --config=loop\nbuild:invalid --invalid_flag_name\nmod --registry='
+        + registry.as_uri()
+        + "\n"
+    )
+    (root / "extra.bazelrc").write_text("build:base --jobs=2\n")
+    bazel = shutil.which("bazelisk") or "bazel"
+    os.environ["USE_BAZEL_VERSION"] = api["PIN"]
+    try:
+        with subprocess.Popen(
+            [api["SERVER"], "server", "--bazel_path", bazel]
+            + (
+                ["--buildifier_path", os.environ["BUILDIFIER"]]
+                if os.getenv("BUILDIFIER")
+                else []
+            ),
+            cwd=root,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        ) as p:
+            try:
+                move = exercise(api["Client"](p, root))
+                assert p.wait(timeout=10) == 0
+            finally:
+                if p.poll() is None:
+                    p.kill()
+        for path in [root / "BUILD", root / "next/BUILD"]:
+            text = path.read_text()
+
+            def offset(position, text=text):
+                return (
+                    sum(map(len, text.splitlines(True)[: position["line"]]))
+                    + position["character"]
+                )
+
+            for edit in sorted(
+                move["changes"][path.as_uri()],
+                key=lambda e: offset(e["range"]["start"]),
+                reverse=True,
+            ):
+                text = (
+                    text[: offset(edit["range"]["start"])]
+                    + edit["newText"]
+                    + text[offset(edit["range"]["end"]) :]
+                )
+            path.write_text(text)
+        subprocess.run(
+            [bazel, "--ignore_all_rc_files", "build", "//:foo"], cwd=root, check=True
+        )
+    finally:
+        subprocess.run([bazel, "shutdown"], cwd=root, check=False)
+print("Editor integration passed")

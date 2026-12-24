@@ -20,6 +20,12 @@ const SIGNATURE_HELP_TRIGGER_CHARACTERS: &[char] = &['(', ',', ')'];
 
 #[derive(Args)]
 pub(crate) struct ServerCommand {
+    /// Trusted HTTPS registry for direct dependency metadata (requires curl).
+    #[clap(long = "registry_url")]
+    pub(crate) registry_url: Option<String>,
+    /// Enable formatting with the specified Buildifier executable.
+    #[clap(long = "buildifier_path")]
+    pub(crate) buildifier_path: Option<String>,
     /// Path to the Bazel binary.
     #[clap(long = "bazel_path")]
     pub(crate) bazel_path: Option<String>,
@@ -34,6 +40,8 @@ impl Default for ServerCommand {
     fn default() -> Self {
         Self {
             bazel_path: None,
+            buildifier_path: None,
+            registry_url: None,
             analysis_debounce_interval: DEFAULT_DEBOUNCE_MS,
         }
     }
@@ -47,7 +55,7 @@ impl ServerCommand {
         let (connection, io_threads) = Connection::stdio();
 
         // Advertise incremental text synchronization and the supported requests.
-        let server_capabilities = serde_json::to_value(ServerCapabilities {
+        let mut server_capabilities = serde_json::to_value(ServerCapabilities {
             completion_provider: Some(CompletionOptions {
                 resolve_provider: Some(true),
                 trigger_characters: Some(make_trigger_characters(COMPLETION_TRIGGER_CHARACTERS)),
@@ -57,6 +65,8 @@ impl ServerCommand {
                 lsp_types::CodeActionOptions {
                     code_action_kinds: Some(vec![
                         lsp_types::CodeActionKind::QUICKFIX,
+                        lsp_types::CodeActionKind::REFACTOR_EXTRACT,
+                        lsp_types::CodeActionKind::REFACTOR_REWRITE,
                         lsp_types::CodeActionKind::SOURCE_ORGANIZE_IMPORTS,
                     ]),
                     ..Default::default()
@@ -85,6 +95,11 @@ impl ServerCommand {
             )),
             ..Default::default()
         })?;
+        server_capabilities["workspace"] = serde_json::json!({"fileOperations":{"willRename":{"filters":[{"scheme":"file","pattern":{"glob":"**/*.bzl","matches":"file"}}]}}});
+        server_capabilities["documentFormattingProvider"] = self.buildifier_path.is_some().into();
+        server_capabilities["inlayHintProvider"] = true.into();
+        server_capabilities["semanticTokensProvider"] = serde_json::json!({"legend":{"tokenTypes":crate::editor::TYPES,"tokenModifiers":[]},"full":true});
+        server_capabilities["documentLinkProvider"] = serde_json::json!({});
         let initialize_params =
             serde_json::from_value(connection.initialize(server_capabilities)?)?;
         event_loop::process_connection(connection, self, initialize_params)?;

@@ -32,32 +32,40 @@ Follow rust-analyzer's [search](https://github.com/rust-lang/rust-analyzer/blob/
 ### 3. Quick fixes and refactoring
 
 - [x] Offer documented replacements for deprecated keyword arguments and directly named callables already in scope. Check resolved imports, aliases, required arguments, duplicate keywords and incompatible types.
-- [ ] Support replacements requiring load edits, positional or unpacked arguments and cross-module migrations. Add missing dependencies, create targets and correct labels and attributes.
+- [x] Support replacements requiring load edits, positional or unpacked arguments and cross-module migrations. Add missing dependencies, create targets and correct labels and attributes.
 - [x] Diagnose unused loads and recheck usage before removing a binding. Merge and sort adjacent, uncommented single-line loads via `source.organizeImports`. Check shadowing, stale diagnostics, comments and conflicting aliases.
 - [x] Merge and sort multiline loads with attached comments. Check CRLF preservation, idempotence and ambiguous comment boundaries.
 - [x] Include implicit name and visibility attributes in symbolic macro completion, signatures and argument validation.
-- [ ] Convert label spelling and extract variables.
-- [ ] Move targets between packages and handle workspace/willRenameFiles. Check shadowing, ambiguity and multi-file edits before offering changes.
+- [x] Convert label spelling and extract variables.
+- [x] Move self-contained native filegroups and aliases between packages and handle workspace/willRenameFiles. Check shadowing, ambiguity and multi-file edits before offering changes.
 
 ### 4. Bzlmod and bazelrc
 
-- [ ] Complete modules and versions using configured registries, cache metadata for offline use, show docs and yanked versions and offer upgrade edits.
-- [ ] Explain requested vs resolved versions and transitive dependencies. Complete extensions and generated repos. Resolve include files, overrides, nested repositories and apparent/canonical names.
-- [ ] Parse quotes, escapes, continuations and comments in rc files. Validate commands and flags against the selected Bazel version, complete values and build settings and diagnose deprecations.
-- [ ] Navigate imports and named configurations, support references and rename, report cycles and preview effective configurations.
+- [x] Complete modules and versions from the lockfile, workspace file registries and explicitly trusted HTTPS metadata for direct dependencies, cache metadata for offline use, show docs and yanked versions and offer upgrade edits.
+- [x] Explain requested vs resolved versions and transitive dependencies. Complete extensions and generated repos. Resolve includes, local overrides and apparent or canonical labels using the current Bazel mapping. Respect nested module boundaries.
+- [x] Parse quotes, escapes, continuations and comments in rc files. Validate commands and flags against the selected Bazel version, complete values and build settings and diagnose deprecations.
+- [x] Navigate imports and named configurations, support references and rename, report cycles and preview effective configurations.
 
 ### 5. Type system
 
-- [ ] Infer providers and fields, symbolic macro attributes, select branches, depset elements, dictionary keys and cross-module returns.
-- [ ] Improve narrowing through type checks, truthiness, boolean expressions, fail and loops. Infer aspect, transition and toolchain contexts.
-- [ ] Use docstrings for signatures and verify generated API types and defaults against Bazel sources.
+- [x] Infer providers and fields, symbolic macro attributes, select branches, depset elements, dictionary keys and cross-module returns.
+- [x] Improve narrowing through type checks, truthiness, boolean expressions, fail and loops. Infer aspect, transition and toolchain contexts.
+- [x] Use docstrings for signatures and compare explicit API type annotations and literal defaults against Bazel 9.4.0 sources.
 
 ### 6. Editor integration
 
-- [ ] Provide inferred type and positional parameter hints, semantic tokens, and document links for labels, loads, modules and rc imports. Check navigation and highlighting in Zed.
-- [ ] Improve outline grouping and symbol presentation in the extension.
+- [x] Provide inferred type and positional parameter hints, semantic tokens, and document links for labels, loads, modules and rc imports. Check navigation and highlighting in Zed.
+- [x] Improve outline grouping and symbol presentation in the extension.
 
 Build/run tasks, build-event diagnostics and snippets are outside this roadmap.
+
+## Editor acceptance checks on Linux amd64
+
+- Run `tools/test-ide` after `bazelisk test -c opt //...`. Set `BUILDIFIER` to an executable path to include formatting. The fixture checks hints, tokens, links, literal extraction, file moves and migration edits with positional and literal unpacked arguments. It applies the target move and builds the caller in the modified workspace.
+- The same test checks named rc configurations across an import, cycle diagnostics, unrelated rc files, yanked versions, upgrade selection, includes and inferred types. `tools/test-workspace` also checks extension and generated repository completion, overrides and repository mapping changes.
+- In this checkout, an HTTPS metadata check with the public Bazel Central Registry returned 56 versions for rules_rust. The hover reported 0.76.2 as requested and resolved, with its dependency list. A separate cache test removes a file registry before reading the metadata again.
+- `tools/check-builtins /path/to/bazel-9.4.0` checks the pinned source annotations. The audit corrected `repository_rule.local`, `module.compatibility_level` and nullable `bazel_dep.repo_name`.
+- A separate Zed 1.33.0 profile showed highlighted Starlark and followed a load to its definition. The extension repository contains the Linux editor regression test.
 
 ## Workspace indexing and responsiveness
 
@@ -97,10 +105,14 @@ Open files share Salsa's parse and UTF-16 line index. External BUILD declaration
 ## Remaining limitations
 
 - External label suggestions read literal declarations from locally available repositories. Generated target search uses the main workspace query. Rule ranking is a heuristic and visibility is displayed without checking access for the current caller.
-- Profile startup, first flag catalog cost and the additional 7–9 MiB of RSS on an idle host. A fallback scan can miss a replacement that preserves modification time, size and package.
+- Profile startup, first flag catalog cost and the additional 7–9 MiB of RSS on an idle host. On Unix, fallback scans now include inode and change time. Other platforms still compare modification time, size and package.
 - Rename fails conservatively for ambiguous macros and unknown rule attributes. Computed target names and indirect references through variables require deeper analysis.
 - The index reads literal lists in REPO.bazel. Evaluating computed ignore patterns and refreshing closed files in clients without save or watch notifications remain open.
-- The API checker compares annotated keyword names. Full default-value and type equivalence, arbitrary forwarded keyword arguments, and exhaustive live coverage of common attributes remain open.
+- The API checker compares annotated keyword names, explicit primitive types and literal defaults. Full default-value and type equivalence, arbitrary forwarded keyword arguments, and exhaustive live coverage of common attributes remain open.
+
+- Opening a nested module as an independent workspace is still needed for a separate Bazel graph. Generated repository names require a usable graph, a lockfile entry or a literal local repository rule invocation. Dynamic macros and arbitrary computed repository names remain outside the static fallback.
+- The configuration preview covers indexed workspace rc files. Escaped configuration names, user rc files and command-line overrides can make the effective command differ.
+- Target moves reject computed arguments and package-relative inputs. Check the destination’s access to dependencies before accepting the change.
 
 ## Dependency audit on 2026-12-24
 

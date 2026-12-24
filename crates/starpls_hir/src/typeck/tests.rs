@@ -942,10 +942,10 @@ infos = f(info1)
             207..213 "[info]": list[DataInfo]
             215..220 "info1": DataInfo
             223..224 "a": def a() -> Unknown
-            223..226 "a()": Unknown
+            223..226 "a()": DataInfo
             244..249 "info2": DataInfo | None
             252..253 "a": def a() -> Unknown
-            252..255 "a()": Unknown
+            252..255 "a()": DataInfo
             280..285 "infos": list[DataInfo]
             288..289 "f": def f(info: DataInfo) -> list[DataInfo]
             290..295 "info1": DataInfo
@@ -1410,7 +1410,7 @@ my_rule = repository_rule(
             233..252 "repository_ctx.attr": struct
             233..257 "repository_ctx.attr.srcs": list[Label]
             259..266 "my_rule": repository_rule
-            269..284 "repository_rule": def repository_rule(implementation: Unknown, attrs: dict[string, Unknown] | None = None, local: bool = None, environ: Sequence[string] = [], configure: bool = False, remotable: bool = False, doc: string | None = None) -> callable
+            269..284 "repository_rule": def repository_rule(implementation: Unknown, attrs: dict[string, Unknown] | None = None, local: bool = False, environ: Sequence[string] = [], configure: bool = False, remotable: bool = False, doc: string | None = None) -> callable
             307..328 "_repository_rule_impl": def _repository_rule_impl(repository_ctx) -> Unknown
             352..358 "\"srcs\"": Literal["srcs"]
             360..364 "attr": attr
@@ -1601,7 +1601,7 @@ my_rule = repository_rule(
             71..79 "ctx.attr": struct
             71..81 "ctx.attr.d": dict[string, Label]
             83..90 "my_rule": repository_rule
-            93..108 "repository_rule": def repository_rule(implementation: Unknown, attrs: dict[string, Unknown] | None = None, local: bool = None, environ: Sequence[string] = [], configure: bool = False, remotable: bool = False, doc: string | None = None) -> callable
+            93..108 "repository_rule": def repository_rule(implementation: Unknown, attrs: dict[string, Unknown] | None = None, local: bool = False, environ: Sequence[string] = [], configure: bool = False, remotable: bool = False, doc: string | None = None) -> callable
             131..141 "_rule_impl": def _rule_impl(ctx) -> Unknown
             165..168 "\"a\"": Literal["a"]
             170..174 "attr": attr
@@ -2105,7 +2105,7 @@ def f():
             33..40 "1, 2, 3": tuple[Literal[1], Literal[2], Literal[3]]
             50..51 "x": Literal["one"]
             54..59 "\"one\"": Literal["one"]
-            64..65 "x": string | int
+            64..65 "x": int | string
         "#]],
     );
 }

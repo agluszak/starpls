@@ -376,13 +376,13 @@ impl Ty {
                         .fields
                         .iter()
                         .enumerate()
-                        .map(|(index, _)| {
+                        .map(|(index, field)| {
                             (
                                 Field(FieldInner::ProviderField {
                                     provider: provider.clone(),
                                     index,
                                 }),
-                                Ty::unknown(),
+                                field.ty.clone().unwrap_or_else(Ty::unknown),
                             )
                         }),
                 ),
@@ -1251,6 +1251,7 @@ where
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TyData {
     Attributes(RuleKind, Arc<RuleAttributes>),
+    Depset(Ty),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1556,6 +1557,7 @@ pub(crate) struct CustomProviderFields {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct CustomProvider {
+    pub(crate) origin: InFile<ExprId>,
     pub(crate) name: Option<Name>,
     pub(crate) doc: Option<InternedString>,
     pub(crate) fields: Option<CustomProviderFields>,
@@ -1666,6 +1668,7 @@ impl Macro {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ProviderField {
+    pub(crate) ty: Option<Ty>,
     pub(crate) name: Name,
     pub(crate) doc: Option<Box<str>>,
 }
@@ -1784,6 +1787,7 @@ pub(crate) struct InferenceContext {
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) resolved_load_stmts: FxHashMap<FileLoadStmt, Option<File>>,
     pub(crate) load_resolution_stack: Vec<(File, LoadStmt)>,
+    pub(crate) inferring_returns: FxHashSet<InFile<StmtId>>,
     pub(crate) type_of_expr: FxHashMap<FileExprId, Ty>,
     pub(crate) type_of_load_item: FxHashMap<FileLoadItemId, Ty>,
     pub(crate) type_of_param: FxHashMap<FileParamId, Ty>,
@@ -2054,6 +2058,10 @@ pub(crate) fn assign_tys(db: &dyn Db, source: &Ty, target: &Ty) -> bool {
     // Assignments involving "Any", "Unknown", or "Unbound" at the top-level
     // are always valid to avoid confusion.
     match (source.kind(), target.kind()) {
+        (
+            TyKind::ProviderInstance(Provider::Custom(a)),
+            TyKind::ProviderInstance(Provider::Custom(b)),
+        ) => a.origin == b.origin,
         (TyKind::Any | TyKind::Unknown, _) | (_, TyKind::Any | TyKind::Unknown) => true,
         (
             TyKind::List(source),
