@@ -45,6 +45,7 @@ pub(crate) struct TargetQuery {
     full: bool,
     packages: BTreeSet<String>,
     invalidated: bool,
+    token: Arc<()>,
 }
 
 impl TargetQuery {
@@ -80,9 +81,12 @@ impl TargetQuery {
 }
 
 pub(crate) struct Server {
+    pub(crate) requests: std::collections::HashMap<lsp_server::RequestId, Arc<()>>,
+    pub(crate) scan_cache: Arc<crate::workspace::DiskCache>,
     pub(crate) scan_token: Arc<()>,
     pub(crate) workspace: Arc<crate::workspace::Workspace>,
     pub(crate) deferred_requests: Vec<lsp_server::Request>,
+    pub(crate) flag_worker: TaskPool<Task>,
     pub(crate) flags: Arc<crate::bazelrc::Flags>,
     pub(crate) config: Arc<ServerConfig>,
     pub(crate) connection: Connection,
@@ -103,6 +107,7 @@ pub(crate) struct Server {
 }
 
 pub(crate) struct ServerSnapshot {
+    pub(crate) request: Option<std::sync::Weak<()>>,
     pub(crate) workspace: Arc<crate::workspace::Workspace>,
     pub(crate) config: Arc<ServerConfig>,
     pub(crate) analysis_snapshot: AnalysisSnapshot,
@@ -155,7 +160,9 @@ impl Server {
 
         let mut workspace = crate::workspace::Workspace::new(bazel_cx.info.workspace.clone());
         workspace.set_rules(&bazel_cx.rules);
-        analysis.set_builtin_defs(load_bazel_builtins(), bazel_cx.rules);
+        let builtins = load_bazel_builtins();
+        workspace.set_rules_docs(&builtins);
+        analysis.set_builtin_defs(builtins, bazel_cx.rules);
 
         // Check for a prelude file. We skip verifying that `//tools/build_tools` is actually a package (i.e.
         // that it actually contains a `BUILD.bazel`) file for simplicity.
@@ -178,8 +185,12 @@ impl Server {
 
         let analysis_debounce_interval = config.args.analysis_debounce_interval;
         let mut server = Server {
+            requests: Default::default(),
+            scan_cache: Default::default(),
             scan_token: Default::default(),
             deferred_requests: Vec::new(),
+            // A cold flag catalog must not occupy all interactive workers.
+            flag_worker: TaskPool::with_num_threads(task_pool_sender.clone(), 1)?,
             flags: Default::default(),
             workspace: Arc::new(workspace),
             config: Arc::new(config),
@@ -228,19 +239,34 @@ impl Server {
         if self.workspace.root.as_os_str().is_empty() {
             return;
         }
+        let previous = self.scan_cache.clone();
+        let debounce = self.workspace.ready;
         self.scan_token = Arc::new(());
         let token = Arc::downgrade(&self.scan_token);
         let root = self.workspace.root.clone();
         let exclusions = Arc::new(crate::workspace::Exclusions::read(&root));
         Arc::make_mut(&mut self.workspace).exclusions = exclusions.clone();
         self.task_pool_handle.spawn(move || {
-            let entries = crate::workspace::scan(&root, &exclusions, || token.strong_count() == 0);
-            Task::Indexed(token, entries)
+            if debounce && token.strong_count() != 0 {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            let start = std::time::Instant::now();
+            let (entries, cache) = crate::workspace::scan_cached(
+                &root,
+                &exclusions,
+                || token.strong_count() == 0,
+                &previous,
+            );
+            if token.strong_count() != 0 {
+                debug!("scanned {} files in {:?}", entries.len(), start.elapsed());
+            }
+            Task::Indexed(token, entries, cache)
         });
     }
 
     pub(crate) fn snapshot(&self) -> ServerSnapshot {
         ServerSnapshot {
+            request: None,
             workspace: self.workspace.clone(),
             config: self.config.clone(),
             analysis_snapshot: self.analysis.snapshot(),
@@ -268,6 +294,15 @@ impl Server {
             };
             let path = document_manager.lookup_by_file_id(file_id);
             if crate::bazelrc::is_rc(&path) {
+                if self
+                    .workspace
+                    .exclusions
+                    .allows(&self.workspace.root, &path)
+                    && let Some(entry) =
+                        crate::workspace::summarize(&self.workspace.root, &path, &document.contents)
+                {
+                    Arc::make_mut(&mut self.workspace).update(path, entry, &mut self.analysis);
+                }
                 continue;
             }
             if crate::workspace::is_source(&path)
@@ -313,7 +348,16 @@ impl Server {
                     crate::workspace::summarize_parsed(&self.workspace.root, &path, syntax, lines)
                 && self.workspace.files.get(&path) != Some(&summary)
             {
-                Arc::make_mut(&mut self.workspace).update(path, summary, &mut self.analysis);
+                let ws = Arc::make_mut(&mut self.workspace);
+                if !ws.disk_loads.contains_key(&path) {
+                    let disk = ws
+                        .files
+                        .get(&path)
+                        .map(|f| f.loads.clone())
+                        .unwrap_or_default();
+                    ws.disk_loads.insert(path.clone(), disk);
+                }
+                ws.update(path, summary, &mut self.analysis);
             }
         }
         if let Some(prelude_file) = prelude_file {
@@ -399,6 +443,7 @@ impl Server {
             // if a full scan is needed. A broken neighbor can block //....
             query.include(packages);
             query.invalidated = true;
+            query.token = Arc::new(());
             return;
         }
         let mut query = TargetQuery::default();
@@ -409,17 +454,24 @@ impl Server {
     pub(crate) fn start_target_query(&mut self, mut query: TargetQuery) {
         query.invalidated = false;
         let packages = query.scope().cloned();
-        debug!(
-            "refreshing Bazel targets, package count: {:?}",
-            packages.as_ref().map(BTreeSet::len)
-        );
+        let token = Arc::downgrade(&query.token);
         self.target_query = Some(query);
         let client = self.bazel_client.clone();
         self.task_pool_handle.spawn(move || {
+            std::thread::sleep(Duration::from_millis(65));
+            if token.strong_count() == 0 {
+                return Task::WorkspaceTargets(None);
+            }
+            debug!(
+                "refreshing Bazel targets, package count: {:?}",
+                packages.as_ref().map(BTreeSet::len)
+            );
             let targets = client
-                .query_workspace_targets(packages.as_ref())
+                .query_workspace_targets(packages.as_ref(), token.clone())
                 .map_err(|err| {
-                    error!("failed to query workspace targets: {err}");
+                    if token.strong_count() != 0 {
+                        error!("failed to query workspace targets: {err}");
+                    }
                 })
                 .ok();
             Task::WorkspaceTargets(targets)
@@ -427,6 +479,13 @@ impl Server {
     }
 }
 
+impl ServerSnapshot {
+    pub fn cancelled(&self) -> bool {
+        self.request
+            .as_ref()
+            .is_some_and(|token| token.strong_count() == 0)
+    }
+}
 impl panic::RefUnwindSafe for ServerSnapshot {}
 
 pub(crate) fn load_bazel_builtins() -> Builtins {

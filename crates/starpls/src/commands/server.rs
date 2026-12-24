@@ -14,7 +14,7 @@ use crate::event_loop;
 use crate::get_version;
 use crate::make_trigger_characters;
 
-const DEFAULT_DEBOUNCE_MS: u64 = 250;
+const DEFAULT_DEBOUNCE_MS: u64 = 125;
 const COMPLETION_TRIGGER_CHARACTERS: &[char] = &['.', '"', '\'', '/', ':', '@', '-'];
 const SIGNATURE_HELP_TRIGGER_CHARACTERS: &[char] = &['(', ',', ')'];
 

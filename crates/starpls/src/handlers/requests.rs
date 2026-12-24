@@ -79,6 +79,11 @@ pub(crate) fn find_references(
         file_id,
         params.text_document_position.position,
     )?);
+    if let Some(matches) =
+        crate::actions::label_references(snapshot, &path, pos, params.context.include_declaration)?
+    {
+        return Ok(Some(matches));
+    }
     let resp = snapshot
         .analysis_snapshot
         .find_references(FilePosition { file_id, pos })?
@@ -117,20 +122,7 @@ pub(crate) fn completion(
         params.text_document_position.position,
     )?);
 
-    let lazy_docs = snapshot
-        .config
-        .caps
-        .text_document
-        .as_ref()
-        .and_then(|caps| caps.completion.as_ref())
-        .and_then(|caps| caps.completion_item.as_ref())
-        .and_then(|caps| caps.resolve_support.as_ref())
-        .is_some_and(|support| {
-            support
-                .properties
-                .iter()
-                .any(|prop| prop == "documentation")
-        });
+    let lazy_docs = snapshot.config.lazy_docs();
     let mut items = snapshot
         .analysis_snapshot
         .completions(
@@ -182,7 +174,10 @@ pub(crate) fn completion(
             let mut item_result = lsp_types::CompletionItem::default();
             if let CompletionItemKind::Target(target) = &item.kind {
                 item_result.detail = Some(format!("{} · {}", target.kind, target.label));
-                if lazy_docs {
+                if lazy_docs
+                    && !target.label.starts_with('@')
+                    && target.label != "//conditions:default"
+                {
                     item_result.data = Some(serde_json::json!({"target": target.label}));
                 } else {
                     item_result.documentation = Some(target_documentation(target));
@@ -214,6 +209,12 @@ pub(crate) fn completion(
         })
         .collect::<Vec<_>>();
     crate::actions::auto_imports(snapshot, &path, pos, &mut items)?;
+    if items
+        .iter()
+        .any(|i| i.kind == Some(lsp_types::CompletionItemKind::REFERENCE))
+    {
+        items.sort_by(|a, b| a.sort_text.cmp(&b.sort_text));
+    }
     Ok(Some(items.into()))
 }
 
@@ -339,7 +340,11 @@ pub(crate) fn workspace_symbols(
     use lsp_types::SymbolInformation;
     use lsp_types::WorkspaceSymbolResponse;
     let mut results = Vec::new();
-    for (path, file, symbol) in crate::workspace::search(&snapshot.workspace.files, &params.query) {
+    for (path, file, symbol) in
+        crate::workspace::search(&snapshot.workspace.files, &params.query, || {
+            snapshot.cancelled()
+        })
+    {
         #[allow(deprecated)]
         results.push(SymbolInformation {
             name: symbol.name.clone(),
@@ -349,6 +354,56 @@ pub(crate) fn workspace_symbols(
             location: Location::new(convert::uri_from_path(path)?, symbol.range),
             container_name: Some(file.label.clone()),
         });
+    }
+    for target in snapshot.analysis_snapshot.generated_targets() {
+        if snapshot.cancelled() {
+            return Ok(None);
+        }
+        let Some(rank) = crate::workspace::symbol_rank(&target.label, &params.query) else {
+            continue;
+        };
+        if results.len() >= 256
+            && crate::workspace::symbol_rank(&results.last().unwrap().name, &params.query)
+                <= Some(rank)
+        {
+            continue;
+        }
+        let mut parts = target.location.rsplitn(3, ':');
+        let (Some(column), Some(line), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (Result::Ok(line), Result::Ok(column)) = (line.parse::<u32>(), column.parse::<u32>())
+        else {
+            continue;
+        };
+        let path = snapshot.workspace.root.join(path);
+        if !snapshot.workspace.files.contains_key(&path) {
+            continue;
+        }
+        let pos = lsp_types::Position::new(line.saturating_sub(1), column.saturating_sub(1));
+        #[allow(deprecated)]
+        let result = SymbolInformation {
+            name: target.label.clone(),
+            kind: lsp_types::SymbolKind::OBJECT,
+            tags: None,
+            deprecated: None,
+            location: Location::new(
+                convert::uri_from_path(path)?,
+                lsp_types::Range::new(pos, pos),
+            ),
+            container_name: Some(
+                target
+                    .generator
+                    .clone()
+                    .unwrap_or_else(|| target.kind.clone()),
+            ),
+        };
+        let idx = results.partition_point(|s| {
+            crate::workspace::symbol_rank(&s.name, &params.query) <= Some(rank)
+        });
+        results.insert(idx, result);
+        results.truncate(256);
     }
     Ok(Some(WorkspaceSymbolResponse::Flat(results)))
 }

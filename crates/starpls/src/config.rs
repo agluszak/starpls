@@ -15,6 +15,20 @@ macro_rules! try_or_default {
 }
 
 impl ServerConfig {
+    pub(crate) fn lazy_docs(&self) -> bool {
+        self.caps
+            .text_document
+            .as_ref()
+            .and_then(|caps| caps.completion.as_ref())
+            .and_then(|caps| caps.completion_item.as_ref())
+            .and_then(|caps| caps.resolve_support.as_ref())
+            .is_some_and(|support| {
+                support
+                    .properties
+                    .iter()
+                    .any(|prop| prop == "documentation")
+            })
+    }
     pub(crate) fn has_text_document_definition_link_support(&self) -> bool {
         try_or_default!(self.caps.text_document.as_ref()?.definition?.link_support)
     }

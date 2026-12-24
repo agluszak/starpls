@@ -44,11 +44,15 @@ pub(crate) struct FetchExternalRepoRequest {
 
 #[derive(Debug)]
 pub(crate) enum Task {
-    Indexed(std::sync::Weak<()>, crate::workspace::Entries),
+    Indexed(
+        std::sync::Weak<()>,
+        crate::workspace::Entries,
+        crate::workspace::DiskCache,
+    ),
     MappingReady,
     AnalysisRequested(Vec<FileId>),
     /// A new set of diagnostics has been processed and is ready for forwarding.
-    DiagnosticsReady(Vec<(FileId, Vec<lsp_types::Diagnostic>)>),
+    DiagnosticsReady(Vec<(FileId, i32, Vec<lsp_types::Diagnostic>)>),
     /// A request has been evaluated and its response is ready.
     ResponseReady(lsp_server::Response),
     UnresolvedNavigation(lsp_server::Request, lsp_server::Response),
@@ -191,17 +195,27 @@ impl Server {
         if file_ids.is_empty() {
             return;
         }
+        let versions: Vec<_> = {
+            let docs = self.document_manager.read();
+            file_ids
+                .into_iter()
+                .filter_map(|id| match docs.get(id)?.source {
+                    crate::document::DocumentSource::Editor(version) => Some((id, version)),
+                    _ => None,
+                })
+                .collect()
+        };
         let snapshot = self.snapshot();
         self.task_pool_handle.spawn(move || {
             let mut res = Vec::new();
 
             // Query the database for diagnostics for each file and convert them to an LSP-compatible format.
-            for file_id in file_ids {
+            for (file_id, version) in versions {
                 let diagnostics = match collect_diagnostics(&snapshot, file_id) {
                     Some(diagnostics) => diagnostics,
                     None => continue,
                 };
-                res.push((file_id, diagnostics));
+                res.push((file_id, version, diagnostics));
             }
 
             Task::DiagnosticsReady(res)
@@ -209,6 +223,7 @@ impl Server {
     }
 
     fn register_and_handle_request(&mut self, req: lsp_server::Request) {
+        self.requests.insert(req.id.clone(), Default::default());
         self.req_queue.incoming.register(req.id.clone(), ());
         self.handle_request(req);
     }
@@ -229,6 +244,9 @@ impl Server {
     }
 
     fn handle_request(&mut self, req: lsp_server::Request) {
+        if self.req_queue.incoming.is_completed(&req.id) {
+            return;
+        }
         if self.handle_bazelrc(&req) {
             return;
         }
@@ -236,7 +254,11 @@ impl Server {
         // defer requests for files that can depend on the main mapping.
         let navigation = matches!(
             req.method.as_str(),
-            "textDocument/definition" | "textDocument/declaration" | "textDocument/hover"
+            "textDocument/definition"
+                | "textDocument/declaration"
+                | "textDocument/hover"
+                | "textDocument/rename"
+                | "textDocument/references"
         );
         let waiting = navigation
             && (self.waiting_for_fetch(&req)
@@ -252,7 +274,7 @@ impl Server {
         if waiting
             || (matches!(
                 req.method.as_str(),
-                "textDocument/rename" | "workspace/symbol"
+                "textDocument/rename" | "textDocument/references" | "workspace/symbol"
             ) && !self.workspace.ready)
         {
             self.deferred_requests.push(req);
@@ -276,6 +298,20 @@ impl Server {
     }
 
     fn handle_notification(&mut self, not: lsp_server::Notification) -> anyhow::Result<()> {
+        if not.method == "$/cancelRequest" {
+            if let Some(id) = not
+                .params
+                .get("id")
+                .and_then(|v| serde_json::from_value::<lsp_server::RequestId>(v.clone()).ok())
+            {
+                self.requests.remove(&id);
+                self.deferred_requests.retain(|req| req.id != id);
+                if let Some(response) = self.req_queue.incoming.cancel(id) {
+                    self.connection.sender.send(response.into())?;
+                }
+            }
+            return Ok(());
+        }
         match_notification! {
             match not {
                 if lsp_types::notification::Initialized as _params => notifications::initialized(self),
@@ -291,15 +327,29 @@ impl Server {
 
     fn handle_task(&mut self, task: Task) {
         match task {
-            Task::Indexed(token, mut entries) => {
+            Task::Indexed(token, mut entries, cache) => {
                 if token.upgrade().is_none() {
                     return;
                 }
+                self.scan_cache = std::sync::Arc::new(cache);
                 let workspace = std::sync::Arc::make_mut(&mut self.workspace);
+                workspace.disk_loads = entries
+                    .iter()
+                    .map(|(p, info)| (p.clone(), info.loads.clone()))
+                    .collect();
                 // Open buffers always win over the on-disk snapshot.
                 let docs = self.document_manager.read();
                 for id in docs.open_files() {
                     let path = docs.lookup_by_file_id(id);
+                    if crate::bazelrc::is_rc(&path)
+                        && workspace.exclusions.allows(&workspace.root, &path)
+                        && let Some(doc) = docs.get(id)
+                        && let Some(entry) =
+                            crate::workspace::summarize(&workspace.root, &path, &doc.contents)
+                    {
+                        entries.insert(path, entry);
+                        continue;
+                    }
                     if workspace.exclusions.allows(&workspace.root, &path)
                         && crate::workspace::is_source(&path)
                         && let Some((syntax, lines)) = self.analysis.parsed_file(id)
@@ -323,19 +373,29 @@ impl Server {
                 for path in deleted {
                     workspace.remove(&path, &mut self.analysis);
                 }
-                for (path, entry) in entries {
+                // Make imported rule docs available before indexing BUILD declarations.
+                let (builds, defs): (Vec<_>, Vec<_>) = entries
+                    .into_iter()
+                    .partition(|(path, _)| crate::workspace::is_build(path));
+                for (path, entry) in defs.into_iter().chain(builds) {
                     if workspace.files.get(&path) != Some(&entry) {
                         workspace.update(path, entry, &mut self.analysis);
                     }
                 }
                 let first_scan = !workspace.ready;
                 workspace.ready = true;
-                if first_scan {
+                if first_scan && self.target_query.is_none() {
                     self.refresh_targets(None);
                 }
                 self.resume_requests();
             }
             Task::MappingReady => {
+                if let Ok(names) = self.bazel_client.repo_mapping_keys("") {
+                    let ws = std::sync::Arc::make_mut(&mut self.workspace);
+                    ws.aliases = std::sync::Arc::new(names.into_iter()
+                        .filter(|name|matches!(self.bazel_client.resolve_repo_from_mapping(name, ""),Ok(Some(repo)) if repo.is_empty()))
+                        .map(|name|format!("@{name}")).collect());
+                }
                 self.analysis.apply_change(Default::default());
                 self.resume_requests();
                 self.force_analysis_for_files
@@ -343,7 +403,12 @@ impl Server {
             }
             Task::AnalysisRequested(file_ids) => self.analysis_requested_for_files = Some(file_ids),
             Task::DiagnosticsReady(diagnostics) => {
-                for (file_id, diagnostics) in diagnostics {
+                let docs = self.document_manager.read();
+                for (file_id, version, diagnostics) in diagnostics {
+                    if !matches!(docs.get(file_id).map(|d| d.source), Some(crate::document::DocumentSource::Editor(current)) if current==version)
+                    {
+                        continue;
+                    }
                     self.diagnostics_manager
                         .set_diagnostics(file_id, diagnostics);
                 }
@@ -352,7 +417,7 @@ impl Server {
                 self.respond(resp);
             }
             Task::UnresolvedNavigation(req, resp) => {
-                if self.waiting_for_fetch(&req) {
+                if !self.req_queue.incoming.is_completed(&req.id) && self.waiting_for_fetch(&req) {
                     self.deferred_requests.push(req);
                 } else {
                     self.respond(resp);
@@ -427,7 +492,10 @@ impl Server {
                     return self.start_target_query(query);
                 }
                 let packages = query.scope();
-                if let Some(targets) = targets {
+                if let Some(mut targets) = targets {
+                    for t in &mut targets {
+                        t.documentation = self.workspace.docs.get(&t.kind).cloned();
+                    }
                     self.analysis.replace_targets(packages, targets);
                     // The disk query can finish after an unsaved rename. Remove
                     // the disk version of each open BUILD before overlaying the editor.
@@ -444,7 +512,14 @@ impl Server {
                             let remove = disk
                                 .as_ref()
                                 .map_or(&[][..], |info| info.targets.as_slice());
-                            self.analysis.update_targets(remove, &file.targets);
+                            let remove = remove
+                                .iter()
+                                .filter(|t| {
+                                    !file.targets.iter().any(|local| t.label == local.label)
+                                })
+                                .cloned()
+                                .collect::<Vec<_>>();
+                            self.analysis.update_targets(&remove, &[]);
                         }
                     }
                     if let Some(packages) = packages {
@@ -456,12 +531,12 @@ impl Server {
                                 .get(&dir.join("BUILD.bazel"))
                                 .or_else(|| self.workspace.files.get(&dir.join("BUILD")))
                             {
-                                self.analysis.update_targets(&[], &file.targets);
+                                self.workspace.enrich(file, &mut self.analysis);
                             }
                         }
                     } else {
                         for file in self.workspace.files.values() {
-                            self.analysis.update_targets(&[], &file.targets);
+                            self.workspace.enrich(file, &mut self.analysis);
                         }
                     }
                 }
@@ -470,6 +545,7 @@ impl Server {
     }
 
     fn respond(&mut self, resp: lsp_server::Response) {
+        self.requests.remove(&resp.id);
         if self.req_queue.incoming.complete(&resp.id).is_some() {
             self.connection.sender.send(resp.into()).unwrap();
         }

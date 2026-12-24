@@ -86,6 +86,7 @@ pub enum CompletionItemKind {
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum CompletionRelevance {
+    PreferredLabel,
     Parameter,
     VariableOrKeyword,
     Builtin,
@@ -128,6 +129,7 @@ enum StringContext {
     Label {
         file_id: FileId,
         text: Box<str>,
+        context: String,
     },
 }
 
@@ -320,12 +322,76 @@ pub(crate) fn completions(
             }
         }
 
-        CompletionAnalysis::String(StringContext::Label { file_id, text }) => {
-            if matches!(trigger_character.as_deref(), Some("@")) {
-                return None;
+        CompletionAnalysis::String(StringContext::Label {
+            file_id,
+            text,
+            context,
+        }) => {
+            let relevance = |kind: &str| {
+                let preferred = match context.as_str() {
+                    "select" => matches!(
+                        kind,
+                        "config_setting" | "config_setting_group" | "constraint_value"
+                    ),
+                    "visibility" => kind == "package_group",
+                    "target_compatible_with" | "constraint_values" => kind == "constraint_value",
+                    "tools" | "tool" | "executable" => {
+                        kind.ends_with("_binary") || kind == "genrule"
+                    }
+                    "deps" | "exports" | "runtime_deps" => {
+                        kind.ends_with("_library") || kind == "alias"
+                    }
+                    "srcs" | "data" => matches!(kind, "filegroup" | "genrule" | "exports_files"),
+                    _ => false,
+                };
+                if preferred {
+                    CompletionRelevance::PreferredLabel
+                } else {
+                    CompletionRelevance::VariableOrKeyword
+                }
+            };
+            let target_item =
+                |label: String, info: std::sync::Arc<starpls_bazel::client::Target>| {
+                    CompletionItem {
+                        label,
+                        relevance: relevance(&info.kind),
+                        kind: CompletionItemKind::Target(info),
+                        mode: None,
+                        filter_text: None,
+                    }
+                };
+            if text.starts_with('@') {
+                if text.contains(':') {
+                    for info in db.external_targets(&text, file_id)? {
+                        items.push(target_item(info.label.split_once(':')?.1.to_owned(), info));
+                    }
+                } else {
+                    for item in db.list_load_candidates(&text, file_id).ok()?? {
+                        if matches!(item.kind, LoadItemCandidateKind::Directory) {
+                            items.push(CompletionItem {
+                                label: item.path,
+                                kind: CompletionItemKind::Folder,
+                                mode: None,
+                                relevance: CompletionRelevance::VariableOrKeyword,
+                                filter_text: None,
+                            });
+                        }
+                    }
+                }
+                return Some(items);
             }
-
             let package = db.resolve_build_file(file_id).unwrap_or_default();
+            if text.starts_with("//conditions:") && context == "select" {
+                items.push(target_item(
+                    "default".into(),
+                    std::sync::Arc::new(starpls_bazel::client::Target {
+                        label: "//conditions:default".into(),
+                        kind: "select fallback".into(),
+                        location: "Bazel".into(),
+                        ..Default::default()
+                    }),
+                ));
+            }
             let is_relative = text.starts_with(':');
             let prefix = strip_last_package_or_target(&text);
             let has_target = text.contains(':');
@@ -341,22 +407,21 @@ pub(crate) fn completions(
                     break;
                 };
                 if has_target {
-                    items.push(CompletionItem {
-                        label: remaining.to_string(),
-                        kind: CompletionItemKind::Target(info.clone()),
-                        mode: None,
-                        relevance: CompletionRelevance::VariableOrKeyword,
-                        filter_text: None,
-                    });
+                    items.push(target_item(remaining.into(), info.clone()));
                 } else if let Some(index) = remaining.find(['/', ':']) {
-                    let package = &remaining[..index];
-                    if !package.is_empty() && !seen_packages.contains(package) {
-                        seen_packages.insert(package);
+                    let segment = &remaining[..index];
+                    if !segment.is_empty() && seen_packages.insert(segment) {
                         items.push(CompletionItem {
-                            label: package.to_string(),
+                            label: segment.to_string(),
                             kind: CompletionItemKind::Folder,
                             mode: None,
-                            relevance: CompletionRelevance::VariableOrKeyword,
+                            relevance: if format!("//{package}/")
+                                .starts_with(&format!("{prefix}{segment}/"))
+                            {
+                                CompletionRelevance::PreferredLabel
+                            } else {
+                                CompletionRelevance::VariableOrKeyword
+                            },
                             filter_text: None,
                         });
                     }
@@ -411,6 +476,20 @@ fn add_keywords(items: &mut Vec<CompletionItem>, is_in_def: bool, is_in_for: boo
     }
 }
 
+pub fn is_select_key(expr: &ast::LiteralExpr) -> bool {
+    expr.syntax()
+        .parent()
+        .and_then(ast::DictEntry::cast)
+        .and_then(|e| e.key())
+        .is_some_and(|k| k.syntax() == expr.syntax())
+        && expr
+            .syntax()
+            .ancestors()
+            .find_map(ast::CallExpr::cast)
+            .and_then(|c| c.callee())
+            .is_some_and(|c| c.syntax().text() == "select")
+}
+
 fn maybe_str_context(file_id: FileId, root: &SyntaxNode, pos: TextSize) -> Option<StringContext> {
     let token = root.token_at_offset(pos).right_biased()?;
     let text = ast::String::cast(token.clone())?;
@@ -423,7 +502,7 @@ fn maybe_str_context(file_id: FileId, root: &SyntaxNode, pos: TextSize) -> Optio
         return Some(StringContext::LoadItem { file_id, load_stmt });
     } else if let Some(expr) = ast::LiteralExpr::cast(parent) {
         if let Some(index_expr) = ast::IndexExpr::cast(expr.syntax().parent()?) {
-            if index_expr.index() == Some(ast::Expression::Literal(expr)) {
+            if index_expr.index() == Some(ast::Expression::Literal(expr.clone())) {
                 return Some(StringContext::DictKey {
                     file_id,
                     lhs: index_expr.lhs()?,
@@ -433,8 +512,22 @@ fn maybe_str_context(file_id: FileId, root: &SyntaxNode, pos: TextSize) -> Optio
 
         // Check if the current text is potentially a label.
         let text = text.value()?;
-        if text.starts_with("//") || text.starts_with(':') {
-            return Some(StringContext::Label { file_id, text });
+        if text.starts_with("//") || text.starts_with([':', '@']) {
+            let context = if is_select_key(&expr) {
+                "select".into()
+            } else {
+                expr.syntax()
+                    .ancestors()
+                    .find_map(ast::KeywordArgument::cast)
+                    .and_then(|arg| arg.name())
+                    .map(|n| n.syntax().text().to_string())
+                    .unwrap_or_default()
+            };
+            return Some(StringContext::Label {
+                file_id,
+                text,
+                context,
+            });
         }
     }
 

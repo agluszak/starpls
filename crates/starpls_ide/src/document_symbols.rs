@@ -246,3 +246,67 @@ rust_library_test(
         )
     }
 }
+
+pub fn keyword(call: &ast::CallExpr, key: &str) -> Option<ast::Expression> {
+    call.arguments()?.arguments().find_map(|arg| {
+        let ast::Argument::Keyword(arg) = arg else {
+            return None;
+        };
+        (arg.name()?.name()?.text() == key)
+            .then(|| arg.expr())
+            .flatten()
+    })
+}
+
+/// Read one literal BUILD declaration and carry package defaults across calls.
+/// The caller supplies the repository, package and source location.
+pub fn literal_target(
+    call: &ast::CallExpr,
+    default_visibility: &mut Option<String>,
+) -> Option<(ast::String, starpls_bazel::client::Target)> {
+    let callee = call.callee()?;
+    if callee.syntax().text() == "package" {
+        *default_visibility =
+            keyword(call, "default_visibility").map(|v| v.syntax().text().to_string());
+        return None;
+    }
+    let token = target_name(call)?;
+    let label = token.value()?;
+    let target = starpls_bazel::client::Target {
+        label: label.into(),
+        kind: callee.syntax().text().to_string(),
+        visibility: keyword(call, "visibility")
+            .map(|v| v.syntax().text().to_string())
+            .or_else(|| default_visibility.clone()),
+        deprecation: keyword(call, "deprecation").and_then(|v| {
+            if let ast::Expression::Literal(l) = v
+                && let ast::LiteralKind::String(s) = l.kind()
+            {
+                s.value().filter(|v| !v.is_empty()).map(String::from)
+            } else {
+                None
+            }
+        }),
+        ..Default::default()
+    };
+    Some((token, target))
+}
+
+// External packages are opened on demand. Memoize the declaration summary
+// against the same file input that navigation and diagnostics use.
+#[salsa::tracked(returns(ref))]
+pub(crate) fn package_targets(db: &dyn Db, file: File) -> Vec<starpls_bazel::client::Target> {
+    let root = parse(db, file).syntax(db);
+    let lines = starpls_common::line_index(db, file);
+    let mut targets = Vec::new();
+    let mut default_visibility = None;
+    for call in root.children().filter_map(ast::CallExpr::cast) {
+        let Some((_, mut target)) = literal_target(&call, &mut default_visibility) else {
+            continue;
+        };
+        let line = lines.line_col(call.syntax().text_range().start()).line + 1;
+        target.location = format!("BUILD:{line}");
+        targets.push(target);
+    }
+    targets
+}

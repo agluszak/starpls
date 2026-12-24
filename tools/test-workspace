@@ -38,6 +38,9 @@ class Client:
     def request(self, method, **params):
         seq = next(self.ids)
         self.send(method, params, id=seq)
+        return self.response(seq)
+
+    def response(self, seq, expected_error=None):
         while True:
             headers = {}
             while True:
@@ -55,7 +58,11 @@ class Client:
                     ]
                 assert msg["method"] != "window/showMessage", msg
                 continue
-            assert msg["id"] == seq and "error" not in msg, msg
+            assert msg["id"] == seq, msg
+            if expected_error is not None:
+                assert msg["error"]["code"] == expected_error, msg
+                return None
+            assert "error" not in msg, msg
             return msg["result"]
 
     def open(self, name, text=None):

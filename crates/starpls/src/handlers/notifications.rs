@@ -56,7 +56,13 @@ pub(crate) fn did_save_text_document(
         .unwrap_or_default();
     let exclusions = matches!(name, ".bazelignore" | "REPO.bazel");
     let module = name == "MODULE.bazel" || name.ends_with(".MODULE.bazel");
-    if !supports_watching(server) || exclusions {
+    if let Some(info) = server.workspace.files.get(&path) {
+        let loads = info.loads.clone();
+        std::sync::Arc::make_mut(&mut server.workspace)
+            .disk_loads
+            .insert(path.clone(), loads);
+    }
+    if exclusions || !supports_watching(server) {
         server.rescan();
     }
     if module {
@@ -71,6 +77,8 @@ pub(crate) fn did_save_text_document(
 fn invalidate_modules(server: &mut Server) {
     let external = server.document_manager.read().cached_external_files();
     server.analysis.forget_files(external);
+    let ws = std::sync::Arc::make_mut(&mut server.workspace);
+    ws.aliases = Default::default();
     server.bazel_client.clear_repo_mappings();
     server.fetched_repos.clear();
     server.pending_repos.clear();
@@ -94,7 +102,7 @@ fn supports_watching(server: &Server) -> bool {
 pub(crate) fn initialized(server: &mut Server) -> anyhow::Result<()> {
     if supports_watching(server) {
         let pattern =
-            "**/{.bazelignore,REPO.bazel,BUILD,BUILD.bazel,MODULE.bazel,*.MODULE.bazel,*.bzl}";
+            "**/{.bazelignore,REPO.bazel,BUILD,BUILD.bazel,MODULE.bazel,*.MODULE.bazel,*.bzl,*.bazelrc,.bazelrc,bazelrc,prelude_bazel}";
         let options = serde_json::json!({"watchers":[{"globPattern":pattern}]});
         let registration = lsp_types::Registration {
             id: "starpls-bazel-files".into(),
@@ -158,13 +166,18 @@ pub(crate) fn watched_files(
             .is_some_and(|s| s == "MODULE.bazel" || s.ends_with(".MODULE.bazel"))
         {
             modules = true;
-        } else if workspace::is_source(&path) {
-            sources.push(path.clone());
+        } else if workspace::is_source(&path) || crate::bazelrc::is_rc(&path) {
+            if workspace::is_source(&path) {
+                sources.push(path.clone());
+            }
             let workspace = std::sync::Arc::make_mut(&mut server.workspace);
             if change.typ == lsp_types::FileChangeType::DELETED {
                 workspace.remove(&path, &mut server.analysis);
             } else if let Ok(text) = std::fs::read_to_string(&path) {
                 if let Some(entry) = workspace::summarize(&workspace.root, &path, &text) {
+                    workspace
+                        .disk_loads
+                        .insert(path.clone(), entry.loads.clone());
                     workspace.update(path, entry, &mut server.analysis);
                 }
             }

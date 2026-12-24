@@ -20,7 +20,7 @@ impl<T> TaskPool<T> {
         })
     }
 
-    fn spawn<F>(&self, f: F)
+    pub(crate) fn spawn<F>(&self, f: F)
     where
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,

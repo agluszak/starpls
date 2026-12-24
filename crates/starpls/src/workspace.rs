@@ -25,6 +25,9 @@ pub(crate) struct Workspace {
     pub root: PathBuf,
     pub files: Entries,
     pub ready: bool,
+    pub docs: Arc<BTreeMap<String, Arc<str>>>,
+    pub aliases: Arc<BTreeSet<String>>,
+    pub disk_loads: BTreeMap<PathBuf, Vec<String>>,
     pub exclusions: Arc<Exclusions>,
     pub rules: Arc<BTreeMap<String, BTreeMap<String, String>>>,
     pub exports: BTreeMap<String, std::collections::BTreeSet<String>>,
@@ -36,6 +39,9 @@ impl Workspace {
             root,
             files: Default::default(),
             ready: false,
+            docs: Default::default(),
+            aliases: Default::default(),
+            disk_loads: Default::default(),
             exclusions: Default::default(),
             rules: Default::default(),
             exports: Default::default(),
@@ -62,7 +68,8 @@ impl Workspace {
         if !pending.is_empty() {
             let mut loaders = HashMap::<&str, Vec<(&Path, &Summary)>>::new();
             for (path, file) in &self.files {
-                for label in &file.loads {
+                for label in self.disk_loads.get(path).unwrap_or(&file.loads) {
+                    let label = self.local(label).unwrap_or(label);
                     loaders.entry(label).or_default().push((path, file));
                 }
             }
@@ -70,6 +77,10 @@ impl Workspace {
             while let Some(label) = pending.pop() {
                 if !seen.insert(label) {
                     continue;
+                }
+                if label == "//tools/build_rules:prelude_bazel" || label.ends_with("/prelude_bazel")
+                {
+                    return None;
                 }
                 for &(path, file) in loaders.get(label)? {
                     if is_build(path) {
@@ -87,7 +98,76 @@ impl Workspace {
         .then_some(packages)
     }
 
+    pub fn candidates<'a>(
+        &'a self,
+        label: &'a str,
+    ) -> impl Iterator<Item = (&'a PathBuf, &'a Arc<Summary>)> {
+        let alias_start = "@".to_owned();
+        self.files.iter().filter(move |(path, info)| {
+            (is_build(path)
+                && label
+                    .split_once(':')
+                    .is_some_and(|(pkg, _)| pkg == info.package()))
+                || info.labels.contains(label)
+                || info
+                    .labels
+                    .range::<String, _>(&alias_start..)
+                    .take_while(|key| key.starts_with('@'))
+                    .any(|key| self.local(key) == Some(label))
+        })
+    }
+
+    pub fn local<'a>(&self, label: &'a str) -> Option<&'a str> {
+        if label.starts_with("//") {
+            return Some(label);
+        }
+        let i = label.find("//")?;
+        (self.aliases.contains(&label[..i]) || matches!(&label[..i], "@" | "@@"))
+            .then_some(&label[i..])
+    }
+
+    pub fn set_rules_docs(&mut self, rules: &starpls_bazel::Builtins) {
+        for rule in &rules.global {
+            if !rule.doc.is_empty() {
+                Arc::make_mut(&mut self.docs)
+                    .entry(rule.name.clone())
+                    .or_insert_with(|| {
+                        Arc::from(starpls_bazel::normalize_doc(&rule.doc, false).trim())
+                    });
+            }
+        }
+    }
+
+    pub fn enrich(&self, info: &Summary, analysis: &mut starpls_ide::Analysis) {
+        if info.targets.is_empty() {
+            return;
+        }
+        let targets = info
+            .targets
+            .iter()
+            .map(|t| {
+                let mut t = t.clone();
+                if let Some((source, remote)) = info.imports.get(&t.kind) {
+                    if let Some(label) = self.local(source)
+                        && let Some((pkg, file)) = label.split_once(':')
+                        && let Some(def) = self
+                            .files
+                            .get(&self.root.join(pkg.trim_start_matches("//")).join(file))
+                        && let Some(doc) = def.definitions.get(remote)
+                    {
+                        Arc::make_mut(&mut t).documentation = Some(doc.clone());
+                    }
+                } else if let Some(doc) = self.docs.get(&t.kind) {
+                    Arc::make_mut(&mut t).documentation = Some(doc.clone());
+                }
+                t
+            })
+            .collect::<Vec<_>>();
+        analysis.update_targets(&[], &targets);
+    }
+
     pub fn set_rules(&mut self, rules: &starpls_bazel::Builtins) {
+        self.set_rules_docs(rules);
         self.rules = Arc::new(
             rules
                 .global
@@ -107,9 +187,17 @@ impl Workspace {
     }
 
     pub fn remove(&mut self, path: &Path, analysis: &mut starpls_ide::Analysis) {
+        self.disk_loads.remove(path);
         if let Some(entry) = self.files.remove(path) {
             self.remove_exports(&entry);
-            analysis.update_targets(&entry.targets, &[]);
+            if is_build(path) {
+                analysis.replace_targets(
+                    Some(&BTreeSet::from([entry.package().to_owned()])),
+                    Vec::new(),
+                );
+            } else {
+                analysis.update_targets(&entry.targets, &[]);
+            }
         }
     }
 
@@ -130,8 +218,21 @@ impl Workspace {
                 .insert(entry.label.clone());
         }
         let previous = old.as_ref().map_or(&[][..], |s| s.targets.as_slice());
-        if previous != entry.targets {
-            analysis.update_targets(previous, &entry.targets);
+        if previous != entry.targets || old.as_ref().is_some_and(|s| s.imports != entry.imports) {
+            analysis.update_targets(previous, &[]);
+            self.enrich(&entry, analysis);
+        }
+        if old
+            .as_ref()
+            .is_some_and(|s| s.definitions != entry.definitions)
+        {
+            for caller in self.files.values().filter(|s| {
+                s.loads
+                    .iter()
+                    .any(|label| self.local(label) == Some(entry.label.as_str()))
+            }) {
+                self.enrich(caller, analysis);
+            }
         }
     }
     fn remove_exports(&mut self, old: &Summary) {
@@ -151,6 +252,9 @@ pub(crate) struct Summary {
     pub targets: Vec<Arc<Target>>,
     pub symbols: Vec<Symbol>,
     pub loads: Vec<String>,
+    pub labels: BTreeSet<String>,
+    pub definitions: BTreeMap<String, Arc<str>>,
+    pub imports: BTreeMap<String, (String, String)>,
     pub label: String,
 }
 
@@ -169,7 +273,7 @@ impl Summary {
     fn exports(&self) -> impl Iterator<Item = &String> {
         self.symbols
             .iter()
-            .filter(|s| self.targets.is_empty() && !s.name.starts_with('_'))
+            .filter(|s| self.label.ends_with(".bzl") && !s.name.starts_with('_'))
             .map(|s| &s.name)
     }
 }
@@ -257,7 +361,21 @@ impl Exclusions {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn scan(root: &Path, ignored: &Exclusions, cancelled: impl Fn() -> bool) -> Entries {
+    scan_cached(root, ignored, cancelled, &Default::default()).0
+}
+
+// Closed files have no Salsa input. Reuse summaries without retaining their
+// parse trees, and include the package boundary in the cache key.
+pub(crate) type DiskCache = BTreeMap<PathBuf, (std::time::SystemTime, u64, PathBuf, Arc<Summary>)>;
+pub(crate) fn scan_cached(
+    root: &Path,
+    ignored: &Exclusions,
+    cancelled: impl Fn() -> bool,
+    previous: &DiskCache,
+) -> (Entries, DiskCache) {
+    let mut cache = DiskCache::new();
     let mut files = Entries::new();
     let mut walker = WalkDir::new(root).into_iter();
     while !cancelled() {
@@ -272,16 +390,31 @@ pub(crate) fn scan(root: &Path, ignored: &Exclusions, cancelled: impl Fn() -> bo
             continue;
         }
         let path = entry.path();
-        if !entry.file_type().is_file() || !is_source(path) {
+        if !entry.file_type().is_file() || !(is_source(path) || crate::bazelrc::is_rc(path)) {
             continue;
         }
-        if let Ok(text) = std::fs::read_to_string(path) {
-            if let Some(summary) = summarize(root, path, &text) {
-                files.insert(path.to_owned(), summary);
+        let stamp = entry
+            .metadata()
+            .ok()
+            .and_then(|m| Some((m.modified().ok()?, m.len())));
+        let pkg = if is_build(path) || crate::bazelrc::is_rc(path) {
+            path.parent().unwrap().to_owned()
+        } else {
+            package(root, path).unwrap_or_default()
+        };
+        let summary = previous
+            .get(path)
+            .filter(|(time, len, dir, _)| stamp == Some((*time, *len)) && *dir == pkg)
+            .map(|(_, _, _, info)| info.clone())
+            .or_else(|| summarize(root, path, &std::fs::read_to_string(path).ok()?));
+        if let Some(summary) = summary {
+            if let Some((time, len)) = stamp {
+                cache.insert(path.to_owned(), (time, len, pkg, summary.clone()));
             }
+            files.insert(path.to_owned(), summary);
         }
     }
-    files
+    (files, cache)
 }
 
 pub(crate) fn is_build(path: &Path) -> bool {
@@ -292,7 +425,9 @@ pub(crate) fn is_build(path: &Path) -> bool {
 }
 
 pub(crate) fn is_source(path: &Path) -> bool {
-    is_build(path) || path.extension().is_some_and(|ext| ext == "bzl")
+    is_build(path)
+        || path.ends_with("tools/build_rules/prelude_bazel")
+        || path.extension().is_some_and(|ext| ext == "bzl")
 }
 
 pub(crate) fn package(root: &Path, path: &Path) -> Option<PathBuf> {
@@ -308,7 +443,12 @@ pub(crate) fn package(root: &Path, path: &Path) -> Option<PathBuf> {
 pub(crate) fn absolute(label: &str, package: &str) -> Option<String> {
     let parsed = Label::parse(label).ok()?;
     if parsed.kind() != RepoKind::Current {
-        return None;
+        return Some(format!(
+            "{}//{}:{}",
+            &label[..label.find("//")?],
+            parsed.package(),
+            parsed.target()
+        ));
     }
     Some(format!(
         "{}:{}",
@@ -339,7 +479,52 @@ pub(crate) fn binding(node: SyntaxNode) -> Option<SyntaxNode> {
 }
 
 pub(crate) fn summarize(root: &Path, path: &Path, text: &str) -> Option<Arc<Summary>> {
-    if root.as_os_str().is_empty() || !is_source(path) || !path.starts_with(root) {
+    if root.as_os_str().is_empty() || !path.starts_with(root) {
+        return None;
+    }
+    if crate::bazelrc::is_rc(path) {
+        let lines = LineIndex::new(text);
+        let mut info = Summary {
+            label: format!("//:{}", path.strip_prefix(root).ok()?.display()),
+            ..Default::default()
+        };
+        let mut continued = false;
+        let mut consumed = 0;
+        for line in text.split_inclusive('\n') {
+            consumed += line.len();
+            let skip = continued;
+            continued = line.trim_end().ends_with('\\');
+            if skip {
+                continue;
+            }
+            let Some(token) = line.split_whitespace().next() else {
+                continue;
+            };
+            let Some((command, name)) = token.split_once(':') else {
+                continue;
+            };
+            if command.is_empty()
+                || !command
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                || name.is_empty()
+            {
+                continue;
+            }
+            let offset = consumed - line.len() + line.len() - line.trim_start().len();
+            let span = starpls_syntax::TextRange::at(
+                offset.try_into().ok()?,
+                starpls_syntax::TextSize::of(token),
+            );
+            info.symbols.push(Symbol {
+                name: token.into(),
+                kind: SymbolKind::KEY,
+                range: crate::convert::lsp_range_from_text_range(span, &lines)?,
+            });
+        }
+        return Some(Arc::new(info));
+    }
+    if !is_source(path) {
         return None;
     }
     summarize_parsed(
@@ -368,9 +553,44 @@ pub(crate) fn summarize_parsed(
         label: format!("//{pkg}:{file}"),
         ..Default::default()
     };
+    let mut default_visibility = None;
+    // Record candidates only. Resolve the enclosing rule and attribute again
+    // against current text before returning references or changes.
+    for lit in syntax.descendants().filter_map(ast::LiteralExpr::cast) {
+        if let ast::LiteralKind::String(s) = lit.kind()
+            && let Some(value) = s.value()
+            && (value.starts_with([':', '@'])
+                || value.starts_with("//")
+                || (build && !value.contains([':', ' ', '\n'])))
+            && (starpls_ide::is_select_key(&lit)
+                || lit
+                    .syntax()
+                    .ancestors()
+                    .find_map(ast::KeywordArgument::cast)
+                    .is_some_and(|arg| !arg.name().is_some_and(|n| n.syntax().text() == "name")))
+            && let Some(key) = absolute(&value, info.package())
+        {
+            info.labels.insert(key);
+        }
+    }
     for node in syntax.children() {
         if let Some(load) = ast::LoadStmt::cast(node.clone()) {
             if let Some(label) = module(&load, info.package()) {
+                for item in load.items() {
+                    let (local, remote) = match item {
+                        ast::LoadItem::Direct(d) => (None, d.name()),
+                        ast::LoadItem::Aliased(a) => {
+                            (a.alias().map(|n| n.syntax().text().to_string()), a.name())
+                        }
+                    };
+                    if let Some(remote) = remote.and_then(ast::String::cast).and_then(|s| s.value())
+                    {
+                        info.imports.insert(
+                            local.unwrap_or_else(|| remote.to_string()),
+                            (label.clone(), remote.into()),
+                        );
+                    }
+                }
                 info.loads.push(label);
             }
             continue;
@@ -379,53 +599,48 @@ pub(crate) fn summarize_parsed(
             let Some(call) = ast::CallExpr::cast(node) else {
                 continue;
             };
-            let Some(token) = starpls_ide::target_name(&call) else {
+            let Some((token, mut declaration)) =
+                starpls_ide::literal_target(&call, &mut default_visibility)
+            else {
                 continue;
             };
-            let Some(name) = token.value() else { continue };
-            let label = format!("//{pkg}:{name}");
+            let label = format!("//{pkg}:{}", declaration.label);
+            declaration.label = label.clone();
             let line = lines.line_col(call.syntax().text_range().start()).line + 1;
-            let mut declaration = Target {
-                label: label.clone(),
-                kind: call.callee().map_or_else(
-                    || "target".into(),
-                    |callee| callee.syntax().text().to_string(),
-                ),
-                location: format!("{}:{line}", path.strip_prefix(root).ok()?.display()),
-                ..Target::default()
-            };
-            for arg in call.arguments()?.arguments() {
-                let ast::Argument::Keyword(arg) = arg else {
-                    continue;
-                };
-                let Some(key) = arg.name().and_then(|n| n.name()) else {
-                    continue;
-                };
-                match key.text() {
-                    "visibility" => {
-                        declaration.visibility =
-                            arg.expr().map(|expr| expr.syntax().text().to_string())
-                    }
-                    "deprecation" => {
-                        if let Some(ast::Expression::Literal(lit)) = arg.expr()
-                            && let ast::LiteralKind::String(value) = lit.kind()
-                        {
-                            declaration.deprecation =
-                                value.value().filter(|s| !s.is_empty()).map(String::from);
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            declaration.location = format!("{}:{line}", path.strip_prefix(root).ok()?.display());
             info.targets.push(Arc::new(declaration));
             (label, SymbolKind::OBJECT, token.syntax().text_range())
         } else {
-            let kind = if ast::DefStmt::can_cast(node.kind()) {
-                SymbolKind::FUNCTION
+            let (kind, doc) = if let Some(def) = ast::DefStmt::cast(node.clone()) {
+                (SymbolKind::FUNCTION, def.doc().and_then(|s| s.value()))
+            } else if let Some(ast::Expression::Call(call)) =
+                ast::AssignStmt::cast(node.clone()).and_then(|a| a.rhs())
+            {
+                let kind = match call.callee()?.syntax().text().to_string().as_str() {
+                    "rule" | "repository_rule" => SymbolKind::CLASS,
+                    "macro" => SymbolKind::METHOD,
+                    "provider" => SymbolKind::STRUCT,
+                    "module_extension" => SymbolKind::MODULE,
+                    _ => SymbolKind::VARIABLE,
+                };
+                let doc = starpls_ide::keyword(&call, "doc").and_then(|e| {
+                    if let ast::Expression::Literal(l) = e
+                        && let ast::LiteralKind::String(s) = l.kind()
+                    {
+                        s.value()
+                    } else {
+                        None
+                    }
+                });
+                (kind, doc)
             } else {
-                SymbolKind::VARIABLE
+                (SymbolKind::VARIABLE, None)
             };
             let Some(name) = binding(node) else { continue };
+            if let Some(doc) = doc {
+                info.definitions
+                    .insert(name.text().to_string(), Arc::from(doc));
+            }
             (name.text().to_string(), kind, name.text_range())
         };
         if let Some(range) = crate::convert::lsp_range_from_text_range(span, lines) {
@@ -483,12 +698,19 @@ fn benchmark_scan() {
     }
     let exclusions = Exclusions::read(&root);
     let start = Instant::now();
-    let index = scan(&root, &exclusions, || false);
+    let (index, cache) = scan_cached(&root, &exclusions, || false, &Default::default());
     assert_eq!(index.len(), 5000);
     eprintln!("full {:?}", start.elapsed());
+    let start = Instant::now();
+    let (warm, _) = scan_cached(&root, &exclusions, || false, &cache);
+    eprintln!("cached {:?}", start.elapsed());
+    assert_eq!(warm.len(), index.len());
+    assert!(warm
+        .iter()
+        .all(|(path, file)| Arc::ptr_eq(file, &index[path])));
     for query in ["target_8", "pkg4194:t9", "missing"] {
         let start = Instant::now();
-        let hits = search(&index, query);
+        let hits = search(&index, query, || false);
         eprintln!(
             "search {query} {:?} ({} results)",
             start.elapsed(),
@@ -517,32 +739,18 @@ fn benchmark_scan() {
 pub(crate) fn search<'a>(
     files: &'a Entries,
     query: &str,
+    cancelled: impl Fn() -> bool,
 ) -> Vec<(&'a Path, &'a Summary, &'a Symbol)> {
     const LIMIT: usize = 256;
     let mut buckets = [const { Vec::new() }; 3];
     'files: for (path, file) in files {
+        if cancelled() {
+            return vec![];
+        }
         for symbol in &file.symbols {
             let name = &symbol.name;
-            let short = name.rsplit(':').next().unwrap();
-            let rank = if query.is_empty()
-                || short.eq_ignore_ascii_case(query)
-                || name.eq_ignore_ascii_case(query)
-            {
-                0
-            } else if [short, name].iter().any(|s| {
-                s.get(..query.len())
-                    .is_some_and(|p| p.eq_ignore_ascii_case(query))
-            }) {
-                1
-            } else {
-                let mut chars = name.chars();
-                if !query
-                    .chars()
-                    .all(|q| chars.any(|c| c.eq_ignore_ascii_case(&q)))
-                {
-                    continue;
-                }
-                2
+            let Some(rank) = symbol_rank(name, query) else {
+                continue;
             };
             if buckets[rank].len() < LIMIT {
                 buckets[rank].push((path.as_path(), file.as_ref(), symbol));
@@ -553,4 +761,28 @@ pub(crate) fn search<'a>(
         }
     }
     buckets.into_iter().flatten().take(LIMIT).collect()
+}
+
+pub fn symbol_rank(name: &str, query: &str) -> Option<usize> {
+    let short = name.rsplit(':').next().unwrap();
+    Some(
+        if query.is_empty() || short.eq_ignore_ascii_case(query) || name.eq_ignore_ascii_case(query)
+        {
+            0
+        } else if [short, name].iter().any(|s| {
+            s.get(..query.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(query))
+        }) {
+            1
+        } else {
+            let mut chars = name.chars();
+            if !query
+                .chars()
+                .all(|q| chars.any(|c| c.eq_ignore_ascii_case(&q)))
+            {
+                return None;
+            }
+            2
+        },
+    )
 }

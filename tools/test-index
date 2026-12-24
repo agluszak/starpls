@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""Check incremental queries, generated labels and workspace navigation against Bazel."""
+
+import os
+import runpy
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+api = runpy.run_path(str(Path(__file__).with_name("test-workspace")))
+signal.alarm(150)
+
+
+def exercise(c):
+    root = c.root
+    c.request(
+        "initialize",
+        rootUri=root.as_uri(),
+        capabilities={
+            "textDocument": {
+                "completion": {
+                    "completionItem": {
+                        "resolveSupport": {"properties": ["documentation"]}
+                    }
+                }
+            }
+        },
+    )
+    c.send("initialized", {})
+
+    def search(name):
+        return c.request("workspace/symbol", query=name)
+
+    def wait(fn):
+        end = time.monotonic() + 15
+        while not (value := fn()):
+            assert time.monotonic() < end, log()
+            time.sleep(0.05)
+        return value
+
+    def log():
+        return (
+            (root / "queries").read_text().splitlines()
+            if (root / "queries").exists()
+            else []
+        )
+
+    def saved(doc):
+        c.send("textDocument/didSave", {"textDocument": doc})
+
+    def change(doc, version, text):
+        c.send(
+            "textDocument/didChange",
+            {
+                "textDocument": {**doc, "version": version},
+                "contentChanges": [{"text": text}],
+            },
+        )
+
+    def watch(path, kind):
+        c.send(
+            "workspace/didChangeWatchedFiles",
+            {"changes": [{"uri": path.as_uri(), "type": kind}]},
+        )
+
+    for name, kind in [
+        ("MyInfo", 23),
+        ("my_ext", 2),
+        ("my_rule", 5),
+        ("my_macro", 6),
+        ("build:ci", 20),
+    ]:
+        hit = search(name)[0]
+        assert hit["name"] == name and hit["kind"] == kind, hit
+    hit = wait(lambda: search("gen_first"))[0]
+    assert (
+        hit["location"]["uri"].endswith("a/BUILD")
+        and hit["location"]["range"]["start"]["line"] == 2
+    ), hit
+    assert hit["containerName"] == "generate(call)", hit
+    c.open(
+        "labels.bzl",
+        'x="//a:gen_first"\ny="//a:"\nz="@ext//:foreign"\nr="@ext//:"\nq="@"\n',
+    )
+    hover = c.at("hover", 0, 10)
+    assert "gather the outputs" in str(hover) and "<code>" not in str(hover), hover
+    assert "//visibility:public" in str(hover) and "generate" in str(hover), hover
+    assert "foreign" in str(c.at("completion", 3, 10))
+    assert "foreign" in str(c.at("hover", 2, 12))
+    assert "ext" in str(c.at("completion", 4, 4))
+    c.open(
+        "more/BUILD",
+        'load("//:catalog.bzl", local="my_rule")\nlocal(name="custom")\nx=":custom"\ny="//conditions:default"\n',
+    )
+    assert "Rule help" in str(c.at("hover", 2, 6))
+    assert "fallback" in str(c.at("hover", 3, 10))
+    c.open("refs/BUILD")
+
+    def refs(include):
+        return c.request(
+            "textDocument/references",
+            textDocument=c.doc,
+            position={"line": 0, "character": 18},
+            context={"includeDeclaration": include},
+        )
+
+    assert len(refs(True)) == 4 and len(refs(False)) == 3, refs(True)
+    edit = c.request(
+        "textDocument/rename",
+        textDocument=c.doc,
+        position={"line": 0, "character": 18},
+        newName="renamed",
+    )
+    assert sum(map(len, edit["changes"].values())) == 4, edit
+    other = edit["changes"][(root / "other/BUILD").as_uri()][0]
+    assert (
+        other["range"]["start"]["character"]
+        == len('filegroup(name="x",srcs=["@demo//refs:')
+        and other["newText"] == "renamed"
+    ), other
+    c.open(
+        "rank/BUILD",
+        'filegroup(name="foo")\nconfig_setting(name="zig",values={"cpu":"x"})\nx=select({":": []})\ny=select({"//conditions:": []})\nz="//"\nfilegroup(name="zoo",srcs=[":"])\n',
+    )
+    assert c.at("completion", 2, 12)[0]["label"] == "zig"
+    assert c.at("completion", 3, 24)[0]["label"] == "default"
+    assert next(i for i in c.at("completion", 4, 5) if i["label"] == "rank")[
+        "sortText"
+    ].startswith("0-")
+    assert c.at("completion", 5, 29)[0]["label"] == "foo"
+    c.open(".bazelrc", "build:edited --jo\n")
+    assert search("build:edited") and not search("build:ci")
+    # Hold the only flag worker. Cancellations and unrelated searches still respond.
+    (root / "flags_pending").touch()
+    for seq in range(5000, 5005):
+        c.send(
+            "textDocument/completion",
+            {"textDocument": c.doc, "position": {"line": 0, "character": 17}},
+            id=seq,
+        )
+    wait(lambda: (root / "flags_started").exists())
+    for seq in range(5000, 5005):
+        c.send("$/cancelRequest", {"id": seq})
+        c.response(seq, expected_error=-32800)
+    assert search("build:edited")
+    (root / "flags_pending").unlink()
+    jobs = next(i for i in c.at("completion", 0, 17) if i["label"] == "--jobs")
+    assert "documentation" not in jobs and api["PIN"] in str(
+        c.request("completionItem/resolve", **jobs)
+    )
+    # Bazel implicitly loads the prelude into every package.
+    before = len(log())
+    (root / "implicit.bzl").write_text("implicit=2\n")
+    watch(root / "implicit.bzl", 2)
+    wait(lambda: len(log()) > before)
+    assert "//..." in log()[-1], log()
+    wait(lambda: search("gen_second"))
+    c.open("a/BUILD")
+    a = c.doc
+    c.open("b/BUILD")
+    b = c.doc
+    c.open("defs.bzl")
+    defs = c.doc
+    # Keep disk load edges while the editor has unsaved changes.
+    change(a, 2, 'filegroup(name="unsaved")\n')
+    path = root / "defs.bzl"
+    path.write_text(path.read_text().replace("gen_second", "gen_third"))
+    change(defs, 2, path.read_text())
+    before = len(log())
+    saved(defs)
+    watch(path, 2)
+    wait(lambda: search("gen_third"))
+    assert search("unsaved")
+    assert (
+        len(log()) == before + 1
+        and all(x in log()[-1] for x in ["//a:*", "//b:*"])
+        and "//..." not in log()[-1]
+    ), log()
+
+    # Coalesced saves and a failing edited package must preserve previous results.
+    def write(doc, v, value):
+        path = Path(doc["uri"].removeprefix("file://"))
+        path.write_text(value)
+        change(doc, v, value)
+        saved(doc)
+        watch(path, 2)
+
+    before = len(log())
+    write(a, 3, 'filegroup(name="co_"+"a")\n')
+    write(b, 2, 'filegroup(name="co_"+"b")\n')
+    wait(lambda: search("co_a") and search("co_b"))
+    assert len(log()) == before + 1, log()
+    write(a, 4, "invalid(\n")
+    wait(lambda: len(log()) > before + 1)
+    time.sleep(0.4)
+    assert search("co_a")
+    (root / "delay").touch()
+    write(a, 5, 'filegroup(name="stale_"+"generation")\n')
+    wait(lambda: (root / "started").exists())
+    write(a, 6, 'filegroup(name="fresh_"+"generation")\n')
+    wait(lambda: search("fresh_generation"))
+    assert not search("stale_generation") and search("co_b")
+    # A query that succeeds while the editor advances cannot restore a disk literal.
+    (root / "hold").touch()
+    write(a, 7, 'filegroup(name="disk_literal")\nfilegroup(name="gate_"+"result")\n')
+    wait(lambda: (root / "blocked").exists())
+    change(a, 8, 'filegroup(name="editor_literal")\n')
+    (root / "hold").unlink()
+    wait(lambda: search("gate_result"))
+    c.open("probe.bzl", 'x="//a:"\n')
+    labels = {i["label"] for i in c.at("completion", 0, 7)}
+    assert "editor_literal" in labels and "disk_literal" not in labels, labels
+    new = root / "new/BUILD"
+    new.parent.mkdir()
+    new.write_text('filegroup(name="brand_"+"new")\n')
+    watch(new, 1)
+    wait(lambda: search("brand_new"))
+    new.unlink()
+    watch(new, 3)
+    wait(lambda: not search("brand_new"))
+    print("Bazel queries", log(), flush=True)
+    c.request("shutdown")
+    c.send("exit", {})
+
+
+with tempfile.TemporaryDirectory(prefix="starpls-index-") as temp:
+    root = Path(temp)
+    os.environ["STARPLS_TEST_BAZEL"] = shutil.which("bazelisk") or "bazel"
+    os.environ["USE_BAZEL_VERSION"] = api["PIN"]
+    for folder in ["a", "b", "refs", "other", "ext", "tools/build_rules"]:
+        (root / folder).mkdir(parents=True)
+    (root / "MODULE.bazel").write_text(
+        'module(name="demo")\nbazel_dep(name="ext",version="1.0")\nlocal_path_override(module_name="ext",path="ext")\n'
+    )
+    (root / "ext/MODULE.bazel").write_text('module(name="ext",version="1.0")\n')
+    (root / "ext/BUILD").write_text('filegroup(name="foreign")\n')
+    (root / ".bazelrc").write_text("build:ci --jobs=3\n")
+    (root / "BUILD").write_text('exports_files(["defs.bzl"])\n')
+    (root / "catalog.bzl").write_text(
+        'MyInfo=provider()\nmy_ext=module_extension()\nmy_rule=rule(doc="Rule help")\nmy_macro=macro()\n'
+    )
+    (root / "defs.bzl").write_text(
+        'def generate(name, state):\n    native.filegroup(name="gen_first" if state==1 else "gen_second")\n'
+    )
+    (root / "a/BUILD").write_text(
+        'load("@demo//:defs.bzl","generate")\npackage(default_visibility=["//visibility:public"])\ngenerate(name="call",state=implicit)\n'
+    )
+    (root / "b/BUILD").write_text(
+        'load("//:defs.bzl","generate")\ngenerate(name="call",state=implicit)\n'
+    )
+    (root / "refs/BUILD").write_text(
+        'filegroup(name="alpha")\nfilegroup(name="beta",srcs=[":alpha"],data=["alpha"],tags=[":alpha"])\n'
+    )
+    (root / "other/BUILD").write_text(
+        'filegroup(name="x",srcs=["@demo//refs:alpha"])\n'
+    )
+    (root / "tools/build_rules/BUILD").write_text("")
+    (root / "tools/build_rules/prelude_bazel").write_text(
+        'load("//:implicit.bzl","implicit")\n'
+    )
+    (root / "implicit.bzl").write_text("implicit=1\n")
+    wrapper = root / "wrapper"
+    wrapper.write_text("""#!/bin/sh
+if [ "$1" = query ]; then
+    for last do :; done
+    echo "$last" >> queries
+    if [ -f hold ]; then touch blocked; while [ -f hold ]; do sleep .02; done; fi
+    if [ -f delay ]; then rm delay; touch started; exec sleep 45; fi
+fi
+if [ "$1" = --version ]; then
+    touch flags_started
+    while [ -f flags_pending ]; do sleep .02; done
+fi
+exec "$STARPLS_TEST_BAZEL" "$@"
+""")
+    wrapper.chmod(0o755)
+    try:
+        for dep in ["defs.bzl", "implicit.bzl"]:
+            output = subprocess.check_output(
+                [
+                    os.environ["STARPLS_TEST_BAZEL"],
+                    "query",
+                    "--noshow_progress",
+                    "--universe_scope=//...",
+                    "--order_output=no",
+                    f"rbuildfiles({dep})",
+                ],
+                text=True,
+                cwd=root,
+            )
+            if dep == "defs.bzl":
+                assert set(output.splitlines()) == {"//a:BUILD", "//b:BUILD"}
+            else:
+                assert set(output.splitlines()) >= {
+                    "//a:BUILD",
+                    "//b:BUILD",
+                    "//refs:BUILD",
+                    "//other:BUILD",
+                    "//:BUILD",
+                }
+        subprocess.run(
+            [os.environ["STARPLS_TEST_BAZEL"], "query", "@ext//:foreign"],
+            cwd=root,
+            check=True,
+        )
+        with subprocess.Popen(
+            [api["SERVER"], "server", "--bazel_path", wrapper],
+            cwd=root,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        ) as p:
+            try:
+                exercise(api["Client"](p, root))
+                assert p.wait(timeout=10) == 0
+            finally:
+                (root / "flags_pending").unlink(missing_ok=True)
+                (root / "hold").unlink(missing_ok=True)
+                if p.poll() is None:
+                    p.kill()
+    finally:
+        subprocess.run(
+            [os.environ["STARPLS_TEST_BAZEL"], "shutdown"], cwd=root, check=False
+        )

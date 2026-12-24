@@ -389,6 +389,32 @@ impl FileLoader for DefaultFileLoader {
         Ok(fs::read_to_string(self.interner.lookup_by_file_id(id))?)
     }
 
+    fn external_build(
+        &self,
+        repo: &str,
+        package: &str,
+        from: FileId,
+    ) -> Option<(FileId, Option<String>)> {
+        let spec = format!("{repo}//{package}:BUILD");
+        let label = Label::parse(&spec).ok()?;
+        if package.split('/').any(|p| matches!(p, ".." | "."))
+            || package.starts_with('/')
+            || matches!(label.repo(), "." | "..")
+        {
+            return None;
+        }
+        let canonical = self
+            .canonical_repo(&label, &self.interner.lookup_by_file_id(from))
+            .ok()?;
+        let root = self.repo_root(&canonical);
+        let dir = root.join(package);
+        let path = ["BUILD.bazel", "BUILD"]
+            .into_iter()
+            .map(|name| dir.join(name))
+            .find(|path| path.is_file())?;
+        self.maybe_intern_file(path, from, None).ok()
+    }
+
     fn resolve_path(
         &self,
         path: &str,

@@ -84,6 +84,7 @@ impl Catalog {
         text: &str,
         position: lsp_types::Position,
         hover: bool,
+        lazy: bool,
     ) -> anyhow::Result<serde_json::Value> {
         let lines = LineIndex::new(text);
         let cursor = utils::text_offset(&lines, position)?;
@@ -144,10 +145,11 @@ impl Catalog {
                     items.push(CompletionItem {
                         label: name,
                         kind: Some(CompletionItemKind::PROPERTY),
-                        documentation: Some(Documentation::MarkupContent(documentation(
-                            flag,
-                            &self.version,
-                        ))),
+                        data: lazy
+                            .then(|| serde_json::json!({"flag":flag.name,"version":self.version})),
+                        documentation: (!lazy).then(|| {
+                            Documentation::MarkupContent(documentation(flag, &self.version))
+                        }),
                         text_edit: range.map(|range| {
                             CompletionTextEdit::Edit(TextEdit::new(range, replacement))
                         }),
@@ -168,16 +170,18 @@ impl Server {
     // Keep rc requests independent of Salsa. Waiting for Bazel with a live
     // analysis snapshot would block subsequent Starlark edits.
     pub(crate) fn handle_bazelrc(&self, req: &lsp_server::Request) -> bool {
-        let Some(uri) = req
-            .params
-            .pointer("/textDocument/uri")
-            .and_then(|u| u.as_str())
-        else {
-            return false;
-        };
-        if !is_rc(Path::new(uri)) {
+        let resolve =
+            req.method == "completionItem/resolve" && req.params.pointer("/data/flag").is_some();
+        if !resolve
+            && !req
+                .params
+                .pointer("/textDocument/uri")
+                .and_then(|u| u.as_str())
+                .is_some_and(|uri| is_rc(Path::new(uri)))
+        {
             return false;
         }
+        let lazy = self.config.lazy_docs();
         let id = req.id.clone();
         let hover = req.method == "textDocument/hover";
         let flags = self.flags.clone();
@@ -185,8 +189,30 @@ impl Server {
         let docs = self.document_manager.clone();
         let params = req.params.clone();
         let completion = req.method == "textDocument/completion";
-        self.task_pool_handle.spawn(move || {
+        let token = Arc::downgrade(&self.requests[&id]);
+        self.flag_worker.spawn(move || {
+            if token.strong_count() == 0 {
+                return Task::ResponseReady(lsp_server::Response::new_ok(id, ()));
+            }
             let result = (|| -> anyhow::Result<_> {
+                if resolve {
+                    let mut item: CompletionItem = serde_json::from_value(params)?;
+                    let catalog = flags.load(&*client)?;
+                    if let Some(data) = &item.data
+                        && data["version"] == catalog.version
+                        && let Some(flag) = catalog
+                            .flags
+                            .flag_infos
+                            .iter()
+                            .find(|f| data["flag"] == f.name)
+                    {
+                        item.documentation = Some(Documentation::MarkupContent(documentation(
+                            flag,
+                            &catalog.version,
+                        )));
+                    }
+                    return Ok(serde_json::to_value(item)?);
+                }
                 if !hover && !completion {
                     return Ok(serde_json::Value::Null);
                 }
@@ -200,7 +226,9 @@ impl Server {
                     };
                     doc.contents.clone()
                 };
-                flags.load(&*client)?.respond(&text, params.position, hover)
+                flags
+                    .load(&*client)?
+                    .respond(&text, params.position, hover, lazy)
             })();
             Task::ResponseReady(match result {
                 Ok(value) => lsp_server::Response::new_ok(id, value),
@@ -242,7 +270,7 @@ fn command_scoped_flag_edits_and_hover() {
     let text = "build:linux --jo\nstartup --jo\ncommon --nokeep\nbuild --jobs=42\n# build --jo";
     let at = |line, col| {
         catalog
-            .respond(text, Position::new(line, col), false)
+            .respond(text, Position::new(line, col), false, false)
             .unwrap()
     };
     let result = at(0, 16);
@@ -252,7 +280,9 @@ fn command_scoped_flag_edits_and_hover() {
     assert_eq!(at(2, 15)[0]["label"], "--nokeep_going");
     assert_eq!(at(3, 10)[0]["textEdit"]["newText"], "--jobs");
     assert!(at(4, 12).is_null());
-    let hover = catalog.respond(text, Position::new(3, 8), true).unwrap();
+    let hover = catalog
+        .respond(text, Position::new(3, 8), true, false)
+        .unwrap();
     let doc = hover["contents"]["value"].as_str().unwrap();
     assert!(doc.contains("bazel 9.4.0") && doc.contains("Concurrent jobs"));
 }

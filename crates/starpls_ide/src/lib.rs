@@ -30,12 +30,15 @@ use starpls_syntax::LineIndex;
 use starpls_syntax::TextRange;
 use starpls_syntax::TextSize;
 
+pub use crate::completions::is_select_key;
 pub use crate::completions::CompletionItem;
 pub use crate::completions::CompletionItemKind;
 pub use crate::completions::CompletionMode;
 pub use crate::completions::Edit;
 pub use crate::completions::InsertReplaceEdit;
 pub use crate::completions::TextEdit;
+pub use crate::document_symbols::keyword;
+pub use crate::document_symbols::literal_target;
 pub use crate::document_symbols::target_name;
 pub use crate::document_symbols::DocumentSymbol;
 pub use crate::document_symbols::SymbolKind;
@@ -74,6 +77,37 @@ pub(crate) struct Database {
 }
 
 impl Database {
+    fn external_targets(&self, label: &str, from: FileId) -> Option<Vec<Arc<Target>>> {
+        let (repo, rest) = label.split_once("//")?;
+        let package = rest.split_once(':').map_or(rest, |(pkg, _)| pkg);
+        let (id, contents) = self.loader.external_build(repo, package, from)?;
+        let file = match self.files.entry(id) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => *entry.insert(File::new(
+                self,
+                id,
+                Dialect::Bazel,
+                Some(FileInfo::Bazel {
+                    api_context: APIContext::Build,
+                    is_external: true,
+                }),
+                contents.or_else(|| self.loader.read_file(id).ok())?,
+            )),
+        };
+        let targets = document_symbols::package_targets(self, file);
+        Some(
+            targets
+                .iter()
+                .map(|target| {
+                    let mut t = target.clone();
+                    t.label = format!("{repo}//{package}:{}", target.label);
+                    t.location = format!("{repo}//{package}:{}", target.location);
+                    Arc::new(t)
+                })
+                .collect(),
+        )
+    }
+
     fn apply_file_changes(&mut self, changes: Vec<(FileId, FileChange)>) {
         let gcx = self.gcx.clone();
         let _guard = gcx.cancel();
@@ -331,7 +365,21 @@ impl Analysis {
         for target in remove {
             labels.remove(&target.label);
         }
-        labels.extend(add.iter().map(|t| (t.label.clone(), t.clone())));
+        for t in add {
+            let mut local = t.clone();
+            if let Some(query) = labels.get(&t.label).filter(|q| q.queried) {
+                let merged = Arc::make_mut(&mut local);
+                merged.generator = query.generator.clone();
+                merged.visibility = merged
+                    .visibility
+                    .clone()
+                    .or_else(|| query.visibility.clone());
+                if merged.documentation.is_none() {
+                    merged.documentation = query.documentation.clone();
+                }
+            }
+            labels.insert(local.label.clone(), local);
+        }
     }
 
     /// Share the editor parse and UTF-16 line map with workspace indexing.
@@ -427,6 +475,14 @@ impl AnalysisSnapshot {
         self.query(|db| goto_definition::goto_definition(db, pos))
     }
 
+    pub fn generated_targets(&self) -> impl Iterator<Item = &Target> {
+        self.db
+            .targets
+            .values()
+            .filter(|t| t.queried)
+            .map(Arc::as_ref)
+    }
+
     pub fn target(&self, label: &str) -> Option<&Target> {
         self.db.targets.get(label).map(Arc::as_ref)
     }
@@ -498,6 +554,15 @@ pub struct LoadFileResult {
 
 /// A trait for loading a path and listing its exported symbols.
 pub trait FileLoader: Send + Sync + 'static {
+    fn external_build(
+        &self,
+        _repo: &str,
+        _package: &str,
+        _from: FileId,
+    ) -> Option<(FileId, Option<String>)> {
+        None
+    }
+
     /// An interned path may outlive its contents after a module change.
     fn read_file(&self, id: FileId) -> anyhow::Result<String> {
         anyhow::bail!("missing file {id:?}")

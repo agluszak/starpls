@@ -1,12 +1,15 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::io::ErrorKind;
+use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::process::Stdio;
 use std::str;
 use std::sync::mpsc;
 use std::sync::Arc;
+use std::sync::Weak;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -61,19 +64,43 @@ pub struct Target {
     pub kind: String,
     pub location: String,
     pub visibility: Option<String>,
+    pub queried: bool,
+    pub generator: Option<String>,
+    pub documentation: Option<Arc<str>>,
     pub deprecation: Option<String>,
 }
 
 impl Target {
-    fn parse(line: &str) -> anyhow::Result<Self> {
-        let (source, label) = line.split_once(" rule //").context("missing rule label")?;
-        let (location, kind) = source.rsplit_once(": ").context("missing rule location")?;
-        Ok(Self {
-            label: format!("//{label}"),
-            kind: kind.into(),
-            location: location.into(),
-            ..Self::default()
-        })
+    fn from_rule(rule: crate::build::Rule) -> Self {
+        let attr = |name: &str| rule.attribute.iter().find(|a| a.name == name);
+        let string = |name: &str| {
+            attr(name)?
+                .string_value
+                .as_deref()
+                .filter(|s| !s.is_empty())
+        };
+        let generator = string("generator_function").map(|func| {
+            let name = string("generator_name").unwrap_or_default();
+            format!("{func}({name})")
+        });
+        let visibility = attr("visibility").map(|a| {
+            if a.string_list_value.is_empty() {
+                "//visibility:private".to_owned()
+            } else {
+                a.string_list_value.join(", ")
+            }
+        });
+        let deprecation = string("deprecation").map(str::to_owned);
+        Self {
+            queried: true,
+            label: rule.name,
+            kind: rule.rule_class,
+            location: rule.location.unwrap_or_default(),
+            visibility,
+            generator,
+            deprecation,
+            ..Default::default()
+        }
     }
 }
 
@@ -92,6 +119,7 @@ pub trait BazelClient: Send + Sync + 'static {
     fn query_workspace_targets(
         &self,
         packages: Option<&BTreeSet<String>>,
+        token: Weak<()>,
     ) -> anyhow::Result<Vec<Target>>;
     fn fetch_repo(&self, repo: &str) -> anyhow::Result<()>;
 }
@@ -114,7 +142,7 @@ struct Mappings {
 pub struct BazelCLI {
     executable: Option<PathBuf>,
     repo_mappings: Arc<RwLock<Mappings>>,
-    requests: Option<mpsc::Sender<(u64, String)>>,
+    requests: Option<mpsc::SyncSender<(u64, String)>>,
 }
 
 impl BazelCLI {
@@ -126,30 +154,83 @@ impl BazelCLI {
     }
 
     fn run_command<const N: usize>(&self, args: [&str; N]) -> anyhow::Result<Vec<u8>> {
+        self.command(args, None)
+    }
+
+    fn command<const N: usize>(
+        &self,
+        args: [&str; N],
+        token: Option<Weak<()>>,
+    ) -> anyhow::Result<Vec<u8>> {
         let executable = self
             .executable
             .as_deref()
             .unwrap_or_else(|| Path::new("bazel"));
-        let output = match Command::new(executable).args(args).output() {
+        let launch = |exe: &Path| {
+            Command::new(exe)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        };
+        let mut child = match launch(executable) {
             Err(err) if self.executable.is_none() && err.kind() == ErrorKind::NotFound => {
-                Command::new("bazelisk")
-                    .args(args)
-                    .output()
-                    .context("could not launch bazel or bazelisk")?
+                launch(Path::new("bazelisk"))?
             }
             result => {
                 result.with_context(|| format!("could not launch {}", executable.display()))?
             }
         };
-        if !output.status.success() {
-            bail!(
-                "bazel {} failed ({}): {}",
-                args.join(" "),
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            );
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = vec![];
+            let result = stdout.read_to_end(&mut out).map(|_| out);
+            let _ = tx.send(result);
+        });
+        let (send_errors, errors) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut err = vec![];
+            let _ = stderr.by_ref().take(65536).read_to_end(&mut err);
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+            let _ = send_errors.send(err);
+        });
+        let start = Instant::now();
+        let mut output = None;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                if !status.success() {
+                    let err = errors
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap_or_default();
+                    bail!(
+                        "bazel {} failed ({status}): {}",
+                        args.join(" "),
+                        String::from_utf8_lossy(&err)
+                    )
+                }
+                return Ok(match output {
+                    Some(out) => out,
+                    None => rx.recv_timeout(Duration::from_secs(2))??,
+                });
+            }
+            if token.as_ref().is_some_and(|t| t.strong_count() == 0)
+                || start.elapsed() >= Duration::from_secs(60)
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("Bazel {} cancelled or timed out", args[0]);
+            }
+            if output.is_none() {
+                if let Ok(result) = rx.recv_timeout(Duration::from_millis(25)) {
+                    output = Some(result?);
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
-        Ok(output.stdout)
     }
 
     fn read_mapping(&self, repo: &str) -> anyhow::Result<Arc<RepoMapping>> {
@@ -172,7 +253,7 @@ impl BazelCLI {
         read: impl Fn(&str) -> anyhow::Result<Arc<RepoMapping>> + Send + 'static,
         ready: impl Fn() + Send + 'static,
     ) -> Self {
-        let (tx, rx) = mpsc::channel::<(u64, String)>();
+        let (tx, rx) = mpsc::sync_channel::<(u64, String)>(32);
         let cache = self.repo_mappings.clone();
         std::thread::spawn(move || {
             for (generation, repo) in rx {
@@ -208,7 +289,7 @@ impl BazelCLI {
             _ => {}
         }
         if let Some(tx) = &self.requests {
-            tx.send((state.generation, repo.to_owned()))?;
+            tx.try_send((state.generation, repo.to_owned()))?;
             state.entries.insert(repo.to_owned(), Mapping::Pending);
             bail!("Bazel repository mapping is loading");
         }
@@ -274,6 +355,7 @@ impl BazelClient for BazelCLI {
     fn query_workspace_targets(
         &self,
         packages: Option<&BTreeSet<String>>,
+        token: Weak<()>,
     ) -> anyhow::Result<Vec<Target>> {
         let pattern = if let Some(packages) = packages {
             let patterns = packages
@@ -284,18 +366,22 @@ impl BazelClient for BazelCLI {
         } else {
             "//...".to_owned()
         };
-        let output = self.run_command([
-            "query",
-            "--noshow_progress",
-            "--order_output=no",
-            "--output=location",
-            "--relative_locations",
+        let output = self.command([
+            "query", "--noshow_progress", "--order_output=no", "--output=streamed_proto",
+            "--relative_locations", "--proto:output_rule_attrs=visibility,generator_name,generator_function,deprecation",
             &format!("kind('.* rule', {pattern})"),
-        ])?;
-        str::from_utf8(&output)?
-            .lines()
-            .map(Target::parse)
-            .collect()
+        ],Some(token.clone()))?;
+        let mut data = output.as_slice();
+        let mut targets = vec![];
+        while !data.is_empty() {
+            if token.strong_count() == 0 {
+                bail!("Query cancelled");
+            }
+            if let Some(rule) = crate::build::Target::decode_length_delimited(&mut data)?.rule {
+                targets.push(Target::from_rule(rule));
+            }
+        }
+        Ok(targets)
     }
 
     fn fetch_repo(&self, repo: &str) -> anyhow::Result<()> {

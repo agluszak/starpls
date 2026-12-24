@@ -127,3 +127,33 @@ pub fn decode_builtins(data: &[u8]) -> anyhow::Result<Builtins> {
     let builtins = Builtins::decode(data)?;
     Ok(builtins)
 }
+
+/// Convert HTML in Bazel builtin descriptions and type names to Starlark help text.
+pub fn normalize_doc(text: &str, is_type: bool) -> String {
+    // The main thing we need to normalize is that many Bazel types in
+    // builtins file are wrapped with HTML tags, e.g. `<a>None</a>`.
+    // We fix this by removing any text between angle brackets.
+    let mut s = String::new();
+    let mut in_tag = false;
+    let chars = text.chars();
+    let mut tag = String::new();
+
+    for ch in chars {
+        match (ch, in_tag) {
+            ('<', _) => in_tag = true,
+            ('>', _) => {
+                match tag.as_str() {
+                    "p" => s.push_str("\n\n"),
+                    "code" | "/code" if !is_type => s.push('`'),
+                    _ => {}
+                }
+                in_tag = false;
+                tag.truncate(0);
+            }
+            (_, true) => tag.push(ch),
+            (_, false) => s.push(ch),
+        }
+    }
+
+    s.to_string()
+}

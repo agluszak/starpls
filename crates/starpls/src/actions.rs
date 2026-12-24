@@ -300,11 +300,15 @@ fn literal(s: ast::String) -> Option<(String, TextRange)> {
 // A macro may derive multiple target names from one name argument.
 fn target_symbol(
     workspace: &crate::workspace::Workspace,
+    info: &crate::workspace::Summary,
     call: &ast::CallExpr,
     attr: &str,
     label: String,
 ) -> Option<Symbol> {
     let name = call.callee()?.syntax().text().to_string();
+    if info.imports.contains_key(&name) {
+        return Some(Symbol::Ambiguous(label));
+    }
     let name = name.strip_prefix("native.").unwrap_or(&name);
     let Some(params) = workspace.rules.get(name) else {
         return Some(Symbol::Ambiguous(label));
@@ -322,9 +326,10 @@ fn target_symbol(
 fn symbols(
     workspace: &crate::workspace::Workspace,
     root: &SyntaxNode,
-    file: &str,
+    info: &crate::workspace::Summary,
     build: bool,
 ) -> Vec<(Symbol, TextRange, bool)> {
+    let file = info.label.as_str();
     let pkg = package(file);
     let mut out = vec![];
     for node in root.children() {
@@ -332,7 +337,7 @@ fn symbols(
             if let Some(call) = ast::CallExpr::cast(node.clone())
                 && let Some((name, range)) = starpls_ide::target_name(&call).and_then(literal)
                 && let Some(symbol) =
-                    target_symbol(workspace, &call, "name", format!("{pkg}:{name}"))
+                    target_symbol(workspace, info, &call, "name", format!("{pkg}:{name}"))
             {
                 out.push((symbol, range, false));
             }
@@ -346,7 +351,9 @@ fn symbols(
         let Some(load) = ast::LoadStmt::cast(node) else {
             continue;
         };
-        let Some(module) = module(&load, pkg) else {
+        let Some(module) =
+            module(&load, pkg).and_then(|label| workspace.local(&label).map(str::to_owned))
+        else {
             continue;
         };
         for item in load.items() {
@@ -366,29 +373,60 @@ fn symbols(
         let Some((value, range)) = literal(s) else {
             continue;
         };
-        if !(value.starts_with(':') || value.starts_with("//")) {
+        if !(value.starts_with([':', '@']) || value.starts_with("//") || build) {
             continue;
         }
-        let Some(arg) = lit
-            .syntax()
-            .ancestors()
-            .find_map(ast::KeywordArgument::cast)
-        else {
+        let Some(label) = absolute(&value, pkg) else {
             continue;
         };
-        let Some(key) = arg.name().and_then(|n| n.name()) else {
+        let Some(label) = workspace.local(&label) else {
             continue;
         };
-        if key.text() == "name" {
-            continue;
-        }
-        let Some(call) = arg.syntax().ancestors().find_map(ast::CallExpr::cast) else {
-            continue;
+        let candidate = if starpls_ide::is_select_key(&lit) {
+            if info.imports.contains_key("select") {
+                Some(Symbol::Ambiguous(label.into()))
+            } else {
+                Some(Symbol::Target(label.into()))
+            }
+        } else {
+            let Some(arg) = lit
+                .syntax()
+                .ancestors()
+                .find_map(ast::KeywordArgument::cast)
+            else {
+                continue;
+            };
+            let Some(key) = arg.name().and_then(|n| n.name()) else {
+                continue;
+            };
+            if key.text() == "name" {
+                continue;
+            }
+            let Some(call) = arg.syntax().ancestors().find_map(ast::CallExpr::cast) else {
+                continue;
+            };
+            let nested = lit
+                .syntax()
+                .ancestors()
+                .take_while(|n| n != arg.syntax())
+                .filter_map(ast::CallExpr::cast)
+                .any(|inner| {
+                    !inner
+                        .callee()
+                        .is_some_and(|c| c.syntax().text() == "select")
+                        || info.imports.contains_key("select")
+                });
+            if nested {
+                Some(Symbol::Ambiguous(label.into()))
+            } else {
+                target_symbol(workspace, info, &call, key.text(), label.into())
+            }
         };
-        if let Some(label) = absolute(&value, pkg)
-            && let Some(symbol) = target_symbol(workspace, &call, key.text(), label)
-        {
-            let start = value.find(':').map_or(value.len(), |i| i + 1);
+        if let Some(symbol) = candidate {
+            let start = value.find(':').map_or_else(
+                || if value.contains("//") { value.len() } else { 0 },
+                |i| i + 1,
+            );
             out.push((
                 symbol,
                 TextRange::new(range.start() + TextSize::from(start as u32), range.end()),
@@ -397,6 +435,68 @@ fn symbols(
         }
     }
     out
+}
+
+// The shorthand //pkg refers to //pkg:pkg. Highlight the last component,
+// but insert :new at the end so renaming keeps the package unchanged.
+fn reference_range(symbol: &Symbol, range: TextRange) -> TextRange {
+    if range.is_empty()
+        && let Symbol::Target(label) = symbol
+        && let Some((_, name)) = label.split_once(':')
+    {
+        return TextRange::new(range.end() - TextSize::of(name), range.end());
+    }
+    range
+}
+
+pub(crate) fn label_references(
+    snapshot: &ServerSnapshot,
+    path: &Path,
+    pos: TextSize,
+    include: bool,
+) -> anyhow::Result<Option<Vec<lsp_types::Location>>> {
+    let ws = &snapshot.workspace;
+    let Some(info) = ws.files.get(path) else {
+        return Ok(None);
+    };
+    let root = parse_module(&source(snapshot, path)?, &mut |_| {}).syntax();
+    let Some((Symbol::Target(label), _, _)) = symbols(ws, &root, info, is_build(path))
+        .into_iter()
+        .find(|(symbol, range, _)| reference_range(symbol, *range).contains_inclusive(pos))
+    else {
+        return Ok(None);
+    };
+    let mut locations = vec![];
+    for (path, info) in ws.candidates(&label) {
+        if snapshot.cancelled() {
+            return Ok(None);
+        }
+        let text = source(snapshot, path)?;
+        let syntax = parse_module(&text, &mut |_| {}).syntax();
+        let lines = LineIndex::new(&text);
+        for (symbol, range, _) in symbols(ws, &syntax, info, is_build(path)) {
+            if !matches!(symbol,Symbol::Target(ref other) if other==&label) {
+                continue;
+            }
+            let range = reference_range(&symbol, range);
+            if !include
+                && info.symbols.iter().any(|s| {
+                    s.name == label
+                        && convert::lsp_range_from_text_range(range, &lines)
+                            .is_some_and(|r| s.range.start <= r.start && r.end <= s.range.end)
+                })
+            {
+                continue;
+            }
+            if let Some(range) = convert::lsp_range_from_text_range(range, &lines) {
+                locations.push(lsp_types::Location::new(
+                    convert::uri_from_path(path)?,
+                    range,
+                ));
+            }
+        }
+    }
+    Ok(Some(locations))
 }
 
 pub(crate) fn rename(
@@ -421,10 +521,10 @@ pub(crate) fn rename(
         .token_at_offset(pos)
         .find(|token| token.kind() == starpls_syntax::T![ident])
         .map(|t| t.text().to_owned());
-    let found = symbols(workspace, &root, &info.label, is_build(&path))
+    let found = symbols(workspace, &root, info, is_build(&path))
         .into_iter()
         .find(|(symbol, range, direct)| {
-            if range.contains_inclusive(pos) {
+            if reference_range(symbol, *range).contains_inclusive(pos) {
                 return true;
             }
             if let Symbol::Export(_, name) = symbol {
@@ -456,18 +556,16 @@ pub(crate) fn rename(
                 bail!("Invalid Bazel target name");
             }
             let new_label = format!("{}:{new}", package(label));
-            if !workspace
-                .files
-                .values()
-                .any(|f| f.targets.iter().any(|t| t.label == *label))
-            {
-                bail!("Cannot rename a generated or unknown target");
-            }
             if workspace
-                .files
-                .values()
-                .any(|f| f.targets.iter().any(|t| t.label == new_label))
+                .candidates(label)
+                .flat_map(|(_, f)| &f.targets)
+                .filter(|t| t.label == *label)
+                .count()
+                != 1
             {
+                bail!("Cannot rename a generated, duplicate or unknown target");
+            }
+            if snapshot.analysis_snapshot.target(&new_label).is_some() {
                 bail!("Target already exists");
             }
             label.split_once(':').unwrap().1
@@ -492,12 +590,22 @@ pub(crate) fn rename(
         }
     };
     let mut changes: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
-    for (path, info) in &workspace.files {
+    let files: Box<dyn Iterator<Item = _> + '_> = match &symbol {
+        Symbol::Target(label) => Box::new(workspace.candidates(label)),
+        _ => Box::new(workspace.files.iter()),
+    };
+    for (path, info) in files {
+        if snapshot.cancelled() {
+            return Ok(None);
+        }
         // Only a direct load can refer to this export. A re-export creates
         // a separate binding whose users keep their current spelling.
         if let Symbol::Export(file, _) = &symbol
             && file != &info.label
-            && !info.loads.contains(file)
+            && !info
+                .loads
+                .iter()
+                .any(|key| workspace.local(key) == Some(file.as_str()))
         {
             continue;
         }
@@ -508,7 +616,7 @@ pub(crate) fn rename(
         let root = parse_module(&text, &mut |_| {}).syntax();
         let lines = LineIndex::new(&text);
         let mut ranges = HashSet::new();
-        for (candidate, range, direct) in symbols(workspace, &root, &info.label, is_build(path)) {
+        for (candidate, range, direct) in symbols(workspace, &root, info, is_build(path)) {
             if let (Symbol::Target(label), Symbol::Ambiguous(other)) = (&symbol, &candidate)
                 && label == other
             {
@@ -598,7 +706,7 @@ mod tests {
             ("alias.bzl","load(\":defs.bzl\", a = \"answer\")\nx = a()\n"),
             ("import.bzl","load(\"//:defs.bzl\", \"answer\")\nx = answer()\ndef f(answer):\n    return answer\n"),
             ("BUILD.bazel","filegroup(name=\"alpha\")\nfilegroup(name=\"beta\", srcs=[\":alpha\"], tags=[\":alpha\"])\ncustom(name=\"macro\")\n"),
-            ("sub/BUILD","filegroup(name=\"dep\", srcs=[\"//:alpha\"])\n"),
+            ("sub/BUILD","filegroup(name=\"dep\", srcs=[\"//:alpha\"])\nx = select({\"//:beta\": []})\n"),
             ("missing.bzl","load(\":defs.bzl\", \"other\")\nx = answer()\n")
         ]{
             let path=root.join(file);
@@ -608,6 +716,7 @@ mod tests {
         }
         workspace.ready = true;
         ServerSnapshot {
+            request: None,
             workspace: Arc::new(workspace),
             config: Default::default(),
             analysis_snapshot: analysis.snapshot(),
@@ -616,7 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn export_rename_skips_unrelated_files() {
+    fn rename_skips_unrelated_files() {
         let mut snapshot = fixture();
         let root = snapshot.workspace.root.clone();
         let unrelated = root.join("unreadable.bzl");
@@ -638,6 +747,19 @@ mod tests {
         .changes
         .unwrap();
         assert_eq!(edits.len(), 3);
+        let edits = rename(
+            &snapshot,
+            serde_json::from_value(json!({
+                "textDocument":{"uri":convert::uri_from_path(root.join("BUILD.bazel")).unwrap()},
+                "position":{"line":0,"character":17},"newName":"omega"
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap()
+        .changes
+        .unwrap();
+        assert_eq!(edits.len(), 2);
     }
 
     #[test]
@@ -656,6 +778,9 @@ mod tests {
         assert!(!edits.contains_key(&uri("missing.bzl")));
         let edits = changes("BUILD.bazel", 0, 17, "omega").unwrap();
         assert_eq!(edits[&uri("BUILD.bazel")].len(), 2);
+        assert_eq!(edits[&uri("sub/BUILD")].len(), 1);
+        let edits = changes("sub/BUILD", 1, 17, "select_condition").unwrap();
+        assert_eq!(edits[&uri("BUILD.bazel")].len(), 1);
         assert_eq!(edits[&uri("sub/BUILD")].len(), 1);
         assert!(changes("BUILD.bazel", 0, 17, "beta").is_err());
         assert!(changes("BUILD.bazel", 2, 14, "renamed")

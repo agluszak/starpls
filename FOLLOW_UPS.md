@@ -6,26 +6,26 @@ Keep semantic features in Starpls and expose them through standard LSP requests.
 
 ### 1. Incremental analysis and responsiveness
 
-- [ ] Measure cold and warm startup, memory, completion and edit-to-diagnostics latency on a large checkout. Record scan, search and cancellation costs separately.
+- [x] Measure cold and warm startup, memory, completion and edit-to-diagnostics latency on a large checkout. Record scan, search and cancellation costs separately.
 - [x] Reuse Salsa's parse and line index for editor summaries. Share declarations and locations with workspace search.
-- [ ] Evaluate tracking the summaries themselves in Salsa and reusing semantic queries for closed files. Measure before adding persistent storage or an FST.
+- [x] Evaluate tracking the summaries themselves in Salsa and reusing semantic queries for closed files. Measure before adding persistent storage or an FST.
 - [x] Scope ordinary BUILD saves to one package and preserve other packages. The live test uses an invalid neighboring package and checks both generated label removal and retention.
-- [ ] Exercise simultaneous saves, package creation and deletion, unsaved edits during a query and failures in the edited package. Check mixed save and watch events for unnecessary retries.
+- [x] Exercise simultaneous saves, package creation and deletion, unsaved edits during a query and failures in the edited package. Check mixed save and watch events for unnecessary retries.
 - [x] Batch affected packages in one Bazel query using the transitive local loads collected for rename. The workspace test changes a macro used directly and via a re-export while another package fails to load. A failed full query retries the known packages.
-- [ ] Check the load scope against Bazel rbuildfiles for repository aliases, implicit loads and unsaved changes to loads. A file with no known callers falls back to a workspace query. Avoid duplicate scans on clients without watchers.
+- [x] Check the load scope against Bazel rbuildfiles for repository aliases, implicit loads and unsaved changes to loads. A file with no known callers falls back to a workspace query. Avoid duplicate scans on clients without watchers.
 - [x] Limit export rename to definitions and direct loaders. Tests cover unreadable unrelated files, alias preservation and shadowed names.
-- [ ] Narrow label rename and reference candidates by scope, then verify matches semantically. Preserve aliases and reject ambiguous edits.
+- [x] Narrow label rename and reference candidates by scope, then verify matches semantically. Preserve aliases and reject ambiguous edits.
 - [x] Defer target documentation with completionItem/resolve when advertised by the client. Keep prior generated labels when a query fails.
-- [ ] Cancel obsolete work and bound background Bazel requests. Measure the cost of resolving flag documentation.
+- [x] Cancel obsolete work and bound background Bazel requests. Measure the cost of resolving flag documentation.
 
 Follow rust-analyzer's [search](https://github.com/rust-lang/rust-analyzer/blob/master/crates/ide-db/src/search.rs) and [symbol index](https://github.com/rust-lang/rust-analyzer/blob/master/crates/ide-db/src/symbol_index.rs) designs. Prefer [Bazel queries](https://bazel.build/query/language) over reconstructing the dependency graph.
 
 ### 2. Bazel intelligence and workspace search
 
 - [x] Search literal BUILD targets and top-level Starlark definitions with workspace/symbol. Check closed files, unsaved edits, exclusions and UTF-16 locations.
-- [ ] Add generated target locations, distinguish rules, macros, providers and extensions, and search named rc configurations.
+- [x] Add generated target locations, distinguish rules, macros, providers and extensions, and search named rc configurations.
 - [x] Show target labels, call names, source locations, explicit visibility and literal deprecation messages in completion and hover. Query Bazel for the kind and location of generated targets.
-- [ ] Add rule docs, effective visibility and macro provenance. Rank local and attribute-compatible labels first. Include external repositories and select conditions.
+- [x] Add rule docs, effective visibility and macro provenance. Rank local and attribute-compatible labels first. Include external repositories and select conditions.
 - [x] Diagnose repeated literal target names on resolved rules and symbolic macros. Check a helper with the same name argument and two real rules in the CLI integration test.
 - [x] Diagnose explicit `Deprecated:` documentation on resolved rules, attributes, symbolic macros, functions and keyword parameters. Check aliases, missing modules and indented examples in the workspace integration test.
 
@@ -59,24 +59,45 @@ Follow rust-analyzer's [search](https://github.com/rust-lang/rust-analyzer/blob/
 
 Build/run tasks, build-event diagnostics and snippets are outside this roadmap.
 
-## Workspace indexing
+## Workspace indexing and responsiveness
 
-An optimized Linux amd64 run over 5,000 synthetic BUILD files with 50,000 literal targets took 112 ms before indexing symbol locations and 133 ms afterward. Five cancellations after 50 ms took 70–101 microseconds from signal to worker return. The scanner checks cancellation between directory entries. A single large file or a slow filesystem can increase latency.
+### Live checks
 
-| In-memory search | Results | Time |
-| --- | ---: | ---: |
-| `target_8` | 256 (limit) | 0.17 ms |
-| `pkg4194:t9` | 1 | 2.25 ms |
-| `missing` | 0 | 1.16 ms |
+Run `tools/test-workspace` and `tools/test-index` after `bazelisk build -c opt //crates/starpls`. Both talk to the server over LSP in temporary workspaces. The latter records each Bazel query and uses barriers to hold commands open during edits.
 
-These are single observations excluding LSP serialization and transport. Search walks the existing summaries, ranks exact and prefix matches before subsequences and caps the result size. Revisit this choice if real workspaces show slow searches.
+- Bazel 9.4.0 reports both BUILD files for `rbuildfiles(defs.bzl)`, including the loader using the main module's apparent name. Even when that loader has an unsaved deletion, saving the shared macro issues one query for those two packages. A prelude dependency affects unrelated packages too, so Starpls refreshes the full workspace. An unknown caller also falls back to a full query.
+- Paired save and watcher notifications for two BUILD files result in one combined query. A failing package retains generated results. A newer save supersedes a blocked query. A successful query cannot restore a literal replaced by an unsaved edit. Creating and deleting a package adds and removes its generated symbols.
+- Search resolves generated names to macro calls, distinguishes Starlark declaration kinds and includes edited rc configurations. Completion and hover checks cover imported rule docs, effective visibility, macro provenance, external packages, select conditions and attribute ranking.
+- The index selects possible references by normalized label and package. Starpls rechecks current text against the loaded bindings and Bazel rule schema. Tests cover bare and relative labels, an apparent repository prefix, non-label strings, ambiguous macros, aliases and unrelated unreadable files.
+- A blocked flag catalog leaves workspace search responsive. Five cancelled LSP requests receive cancellation responses. One worker loads flag data, one handles repository mappings with a 32-entry queue, and target refreshes coalesce into one active query. Bazel commands have a 60-second timeout.
 
-With rule metadata, three subsequent runs on the same fixture took 167–219 ms to scan (median 170 ms). Search took 0.21–3.64 ms. Other builds were active during these measurements. Profile metadata allocation and repeat under controlled load before attributing the difference to a specific change.
+### Measurements
 
-Reproduce with `bazelisk test -c opt //crates/starpls:starpls_test --test_arg=--ignored --test_arg=benchmark_scan --test_arg=--nocapture --test_output=all`.
+Run `tools/benchmark-workspace /path/to/bazel [server-binary]` on Linux amd64. These observations compare `63553f1` with the optimized server before the final standalone select-key reference change. The harness copied 666 tracked Bazel and Starlark files from Bazel `12a66f2e059d` into an isolated workspace with a minimal module and a 100-target probe. It measures editor indexing, not successful evaluation of Bazel's own full build graph. Both runs launch a fresh Starpls process. Cold starts use a fresh Bazel output base and warm starts reuse it.
+
+| Metric | Baseline cold | Updated cold | Baseline warm | Updated warm |
+| --- | ---: | ---: | ---: | ---: |
+| Launch to first indexed symbol, ms | 7258 | 8238 | 201 | 395 |
+| Server RSS, MiB | 17.8 | 24.9 | 17.5 | 26.1 |
+| Search median, ms | 0.99 | 0.49 | 0.44 | 1.43 |
+| Completion median, ms | 0.29 | 0.27 | 0.26 | 0.32 |
+| Edit to diagnostics median, ms | 253.5 | 129.3 | 254.1 | 133.3 |
+| First flag catalog, ms | 111 | 628 | 72 | 196 |
+| Cached flag completion median, ms | 0.17 | 0.22 | 0.17 | 0.40 |
+| Flag documentation resolve median, ms | inline | 0.15 | inline | 0.07 |
+
+Search and completion use 20 requests each, diagnostics use 10 edits. RSS is sampled after the requests and excludes Bazel. The default analysis debounce dropped from 250 to 125 ms. Other builds and memory pressure affected these single runs, especially the updated warm run. Repeat under controlled load before attributing startup or catalog regressions to a specific change.
+
+For a separate scanner benchmark run `bazelisk test -c opt //crates/starpls:starpls_test --test_arg=--ignored --test_arg=benchmark_scan --test_arg=--nocapture --test_output=all`. Three runs with 5,000 BUILD files and 50,000 targets took 162–170 ms for a full scan and 23–24 ms to revalidate and reuse all 5,000 summaries. In-memory search took 0.20–0.22 ms for a capped exact match, 3.02–3.09 ms for a subsequence and 2.84–2.94 ms for a miss. Fifteen cancellations after 50 ms took 154–371 µs from signal to worker return. A final run after expanding standalone select-key references, with the host under heavier load, took 291 ms for a full scan and 36 ms for a cached scan. Cancellation took 223–645 µs. The scanner checks between entries, so one large file or a slow filesystem can delay cancellation.
+
+### Index design
+
+Open files share Salsa's parse and UTF-16 line index. External BUILD declarations use an on-demand tracked query against the same file input as navigation. Local summaries also depend on package boundaries, exclusions, open buffers and saved load edges. Tracking every closed workspace file would require synchronizing these inputs and retaining source text even for files that never receive a semantic request. Keep compact immutable summaries, revalidate modification time, length and package on fallback scans, and parse only selected files for references and rename. The measured scan and search costs do not yet justify a persistent cache or an FST.
 
 ## Remaining limitations
 
+- External label suggestions read literal declarations from locally available repositories. Generated target search uses the main workspace query. Rule ranking is a heuristic and visibility is displayed without checking access for the current caller.
+- Profile startup, first flag catalog cost and the additional 7–9 MiB of RSS on an idle host. A fallback scan can miss a replacement that preserves modification time, size and package.
 - Rename fails conservatively for ambiguous macros and unknown rule attributes. Computed target names and indirect references through variables require deeper analysis.
 - The index reads literal lists in REPO.bazel. Evaluating computed ignore patterns and refreshing closed files in clients without save or watch notifications remain open.
 - The API checker compares annotated keyword names. Full default-value and type equivalence, arbitrary forwarded keyword arguments, and exhaustive live coverage of common attributes remain open.

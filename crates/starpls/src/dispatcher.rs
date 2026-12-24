@@ -32,8 +32,16 @@ impl<'a> RequestDispatcher<'a> {
             None => return self,
         };
 
-        let snapshot = self.server.snapshot();
+        let mut snapshot = self.server.snapshot();
+        snapshot.request = self
+            .server
+            .requests
+            .get(&req.id)
+            .map(std::sync::Arc::downgrade);
         self.server.task_pool_handle.spawn(move || {
+            if snapshot.cancelled() {
+                return Task::ResponseReady(lsp_server::Response::new_ok(req.id, ()));
+            }
             let res = panic::catch_unwind(|| f(&snapshot, params));
             let response = match res {
                 Ok(res) => match res {
