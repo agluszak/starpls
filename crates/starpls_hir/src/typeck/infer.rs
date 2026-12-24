@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use either::Either;
+use starpls_bazel::APIContext;
 use starpls_common::line_index;
 use starpls_common::parse;
 use starpls_common::Diagnostic;
@@ -77,6 +78,45 @@ use crate::typeck::TyKind;
 use crate::typeck::TypeRef;
 use crate::typeck::TypecheckCancelled;
 use crate::Name;
+
+// Treat only explicit documentation sections as deprecations. A mention
+// in prose or in a parameter description does not deprecate the callable.
+fn deprecation(doc: &str) -> Option<&str> {
+    if !doc.contains("Deprecated:") {
+        return None;
+    }
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    // The first line can start immediately after the opening quotes.
+    let margin = doc
+        .lines()
+        .skip(1)
+        .filter(|line| !line.trim().is_empty())
+        .map(indent)
+        .min()
+        .unwrap_or_default();
+    let mut lines = doc.lines().enumerate();
+    let mut fenced = false;
+    while let Some((index, line)) = lines.next() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        }
+        if fenced || (index != 0 && indent(line) > margin) {
+            continue;
+        }
+        if let Some(message) = line.trim().strip_prefix("Deprecated:") {
+            let message = message.trim();
+            return Some(if message.is_empty() {
+                lines
+                    .next()
+                    .map(|(_, line)| line.trim())
+                    .unwrap_or_default()
+            } else {
+                message
+            });
+        }
+    }
+    None
+}
 
 impl TyContext<'_> {
     fn infer_all_exprs(&mut self, file: File) {
@@ -335,9 +375,68 @@ impl TyContext<'_> {
         }
 
         let line_index = line_index(self.db, file);
+        let mut unused = Vec::new();
+        if !self.shared_state.options.allow_unused_definitions
+            && matches!(
+                file.api_context(self.db),
+                Some(APIContext::Build | APIContext::Bzl)
+            )
+            && self.db.get_bazel_prelude_file() != Some(file.id(self.db))
+            && module.load_items.iter().next().is_some()
+            && parse::accumulated::<starpls_common::Diagnostics>(self.db, file).is_empty()
+        {
+            let map = source_map(self.db, file);
+            let text = file.contents(self.db);
+            // Type comments do not generate name expressions.
+            let type_names: std::collections::HashSet<_> = if text.contains("# type:") {
+                parse(self.db, file)
+                    .syntax(self.db)
+                    .descendants()
+                    .filter_map(ast::PathType::cast)
+                    .filter_map(|path| path.segments().next())
+                    .map(|name| name.syntax().text().to_string())
+                    .collect()
+            } else {
+                Default::default()
+            };
+            for (id, item) in module.load_items.iter() {
+                if self
+                    .cx
+                    .used_load_items
+                    .contains(&FileLoadItemId::new(file, id))
+                {
+                    continue;
+                }
+                let name = match item {
+                    LoadItem::Direct { name, .. } => name.as_ref(),
+                    LoadItem::Aliased { alias, .. } => alias.as_str(),
+                };
+                let Some(ptr) = map.load_item_map_back.get(&id) else {
+                    continue;
+                };
+                let range = ptr.syntax_node_ptr().text_range();
+                let tail = &text[usize::from(range.end())..];
+                if name == "_"
+                    || type_names.contains(name)
+                    || tail.lines().next().is_some_and(|s| s.contains("# @unused"))
+                {
+                    continue;
+                }
+                unused.push(Diagnostic {
+                    message: format!(r#"Unused load of "{name}""#),
+                    severity: Severity::Warning,
+                    range: FileRange {
+                        file_id: file.id(self.db),
+                        range,
+                    },
+                    tags: Some(vec![DiagnosticTag::Unnecessary]),
+                });
+            }
+        }
         self.cx
             .diagnostics
             .iter()
+            .chain(&unused)
             .filter(|diagnostic| {
                 if diagnostic.range.file_id != file.id(self.db) {
                     return false;
@@ -607,6 +706,26 @@ impl TyContext<'_> {
                 let mut saw_keyword = false;
                 let mut saw_unpacked_dict = false;
                 let callee_ty = self.infer_expr(file, *callee);
+                let doc = match callee_ty.kind() {
+                    TyKind::Function(def) => def.func().doc(db).as_deref(),
+                    TyKind::Rule(rule) => rule.doc.as_deref(),
+                    TyKind::Macro(m) => m.doc.map(|doc| doc.value(db).as_ref()),
+                    TyKind::BuiltinFunction(func) => Some(func.doc(db).as_str()),
+                    _ => None,
+                };
+                if let Some(message) = doc.and_then(deprecation) {
+                    let message = if message.is_empty() {
+                        "Deprecated callable".to_owned()
+                    } else {
+                        format!("Deprecated: {message}")
+                    };
+                    self.add_expr_diagnostic_warning(
+                        file,
+                        *callee,
+                        Some(vec![DiagnosticTag::Deprecated]),
+                        message,
+                    );
+                }
                 let arg_tys: Vec<_> = args
                     .iter()
                     .map(|arg| match arg {
@@ -702,6 +821,14 @@ impl TyContext<'_> {
                                     }
                                 }
                                 SlotProvider::Single(expr, index) => {
+                                    if let Some(reason) = hir_param.doc().and_then(deprecation) {
+                                        self.deprecated_argument(
+                                            file,
+                                            expr,
+                                            hir_param.name(),
+                                            reason,
+                                        );
+                                    }
                                     let ty = &arg_tys[index];
                                     if !assign_tys(db, ty, &param_ty) {
                                         self.add_expr_diagnostic_error(file, expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), param_ty.display(self.db).alt()));
@@ -785,30 +912,7 @@ impl TyContext<'_> {
                                     } = param
                                     {
                                         if *deprecated {
-                                            let source_map = source_map(self.db, file);
-                                            let arg_name_node = source_map
-                                                .expr_map_back
-                                                .get(&expr)
-                                                .and_then(|arg_value_ptr| {
-                                                    arg_value_ptr.syntax_node_ptr().try_to_node(
-                                                        &parse(self.db, file).syntax(self.db),
-                                                    )
-                                                })
-                                                .and_then(|arg_value_node| arg_value_node.parent())
-                                                .and_then(ast::KeywordArgument::cast)
-                                                .and_then(|keyword_arg| keyword_arg.name());
-                                            if let Some(arg_name_node) = arg_name_node {
-                                                self.add_diagnostic_for_range(
-                                                    file,
-                                                    Severity::Info,
-                                                    arg_name_node.syntax().text_range(),
-                                                    Some(vec![DiagnosticTag::Deprecated]),
-                                                    format!(
-                                                        "Argument \"{}\" is deprecated",
-                                                        name.as_str()
-                                                    ),
-                                                );
-                                            }
+                                            self.deprecated_argument(file, expr, name, "");
                                         }
                                     }
                                 }
@@ -853,6 +957,9 @@ impl TyContext<'_> {
                                     }
                                 }
                                 SlotProvider::Single(expr, index) => {
+                                    if let Some(reason) = deprecation(param.doc()) {
+                                        self.deprecated_argument(file, expr, &param.name(), reason);
+                                    }
                                     let ty = &arg_tys[index];
                                     if !assign_tys(db, ty, &param_ty) {
                                         self.add_expr_diagnostic_error(file, expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), param_ty.display(self.db).alt()));
@@ -903,6 +1010,11 @@ impl TyContext<'_> {
                             if let Slot::Keyword { provider, .. } = slot {
                                 match provider {
                                     SlotProvider::Single(expr, index) => {
+                                        if let Some(reason) =
+                                            attr.doc.and_then(|doc| deprecation(doc.value(db)))
+                                        {
+                                            self.deprecated_argument(file, expr, name, reason);
+                                        }
                                         let ty = &arg_tys[index];
                                         if !assign_tys(db, ty, &expected_ty) {
                                             self.add_expr_diagnostic_error(file, expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), expected_ty.display(self.db).alt()));
@@ -995,7 +1107,6 @@ impl TyContext<'_> {
 
                         // Check for any disallowed attributes.
                         for arg in args.iter() {
-                            eprintln!("{:?}", arg);
                             match arg {
                                 Argument::Keyword { name, expr }
                                     if makro.disallowed_attrs().any(|n| n == name) =>
@@ -1016,6 +1127,11 @@ impl TyContext<'_> {
                             if let Slot::Keyword { provider, .. } = slot {
                                 match provider {
                                     SlotProvider::Single(expr, index) => {
+                                        if let Some(reason) =
+                                            attr.doc.and_then(|doc| deprecation(doc.value(db)))
+                                        {
+                                            self.deprecated_argument(file, expr, name, reason);
+                                        }
                                         let ty = &arg_tys[index];
                                         if !assign_tys(db, ty, &expected_ty) {
                                             self.add_expr_diagnostic_error(file, expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), expected_ty.display(self.db).alt()));
@@ -1514,6 +1630,9 @@ impl TyContext<'_> {
                             self.infer_param(file, func.params(self.db)[*index])
                         }
                         ScopeDef::LoadItem(LoadItemDef { load_item, .. }) => {
+                            self.cx
+                                .used_load_items
+                                .insert(FileLoadItemId::new(file, *load_item));
                             self.infer_load_item(file, *load_item)
                         }
                         // This should be unreachable.
@@ -1952,6 +2071,34 @@ impl TyContext<'_> {
                     .then_some(first_ty)
             })
             .unwrap_or(default)
+    }
+
+    fn deprecated_argument(&mut self, file: File, expr: ExprId, name: &Name, reason: &str) {
+        let Some(node) = source_map(self.db, file)
+            .expr_map_back
+            .get(&expr)
+            .and_then(|ptr| {
+                ptr.syntax_node_ptr()
+                    .try_to_node(&parse(self.db, file).syntax(self.db))
+            })
+            .and_then(|value| value.parent())
+            .and_then(ast::KeywordArgument::cast)
+            .and_then(|arg| arg.name())
+        else {
+            return;
+        };
+        let mut message = format!(r#"Argument "{name}" is deprecated"#);
+        if !reason.is_empty() {
+            message.push_str(". ");
+            message.push_str(reason);
+        }
+        self.add_diagnostic_for_range(
+            file,
+            Severity::Info,
+            node.syntax().text_range(),
+            Some(vec![DiagnosticTag::Deprecated]),
+            message,
+        );
     }
 
     fn add_expr_diagnostic_warning<T: Into<String>>(

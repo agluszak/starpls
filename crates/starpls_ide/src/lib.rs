@@ -397,6 +397,20 @@ impl AnalysisSnapshot {
         self.query(|db| diagnostics::diagnostics(db, file_id))
     }
 
+    /// Avoid offering destructive edits against a different editor revision.
+    pub fn diagnostics_for_text(&self, id: FileId, text: &str) -> Cancellable<Vec<Diagnostic>> {
+        self.query(|db| {
+            if db
+                .get_file(id)
+                .is_some_and(|file| file.contents(db) == text)
+            {
+                diagnostics::diagnostics(db, id)
+            } else {
+                Vec::new()
+            }
+        })
+    }
+
     pub fn document_symbols(&self, file_id: FileId) -> Cancellable<Option<Vec<DocumentSymbol>>> {
         self.query(|db| document_symbols::document_symbols(db, file_id))
     }

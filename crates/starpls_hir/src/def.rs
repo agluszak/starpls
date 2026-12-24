@@ -488,7 +488,7 @@ pub(crate) struct Function {
     pub(crate) name: Name,
     #[returns(clone)]
     pub(crate) ret_type_ref: Option<TypeRef>,
-    #[returns(clone)]
+    #[returns(ref)]
     pub(crate) doc: Option<Box<str>>,
     #[returns(clone)]
     ptr: SyntaxNodePtr,

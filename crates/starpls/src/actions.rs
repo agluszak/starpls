@@ -31,6 +31,8 @@ use crate::workspace::binding;
 use crate::workspace::is_build;
 use crate::workspace::module;
 
+mod loads;
+
 fn source(snapshot: &ServerSnapshot, path: &Path) -> anyhow::Result<String> {
     let docs = snapshot.document_manager.read();
     if let Some(doc) = docs
@@ -160,9 +162,80 @@ pub(crate) fn quick_fixes(
     };
     let text = source(snapshot, &path)?;
     let lines = LineIndex::new(&text);
-    let root = parse_module(&text, &mut |_| {}).syntax();
+    let mut valid = true;
+    let root = parse_module(&text, &mut |_| valid = false).syntax();
     let mut fixes = vec![];
+    let requested = |kind: &str| {
+        params.context.only.as_ref().is_none_or(|only| {
+            only.iter().any(|filter| {
+                let prefix = filter.as_str();
+                prefix.is_empty()
+                    || kind == prefix
+                    || kind
+                        .strip_prefix(prefix)
+                        .is_some_and(|s| s.starts_with('.'))
+            })
+        })
+    };
+    let action = |title: String, kind, diagnostics, edits| {
+        CodeAction {
+            title,
+            kind: Some(kind),
+            diagnostics,
+            edit: Some(WorkspaceEdit {
+                changes: Some(HashMap::from([(uri.clone(), edits)])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .into()
+    };
+    if valid && params.context.only.is_some() && requested("source.organizeImports") {
+        let edits = loads::organize(&root, &text, &lines)?;
+        if !edits.is_empty() {
+            fixes.push(action(
+                "Organize loads".into(),
+                CodeActionKind::SOURCE_ORGANIZE_IMPORTS,
+                None,
+                edits,
+            ));
+        }
+    }
+    if !requested("quickfix") {
+        return Ok(Some(fixes));
+    }
+    let mut fresh = None;
     for diagnostic in params.context.diagnostics {
+        if valid
+            && let Some(name) = diagnostic
+                .message
+                .strip_prefix("Unused load of \"")
+                .and_then(|s| s.strip_suffix('"'))
+        {
+            if fresh.is_none() {
+                let Some(id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+                    continue;
+                };
+                fresh = Some(snapshot.analysis_snapshot.diagnostics_for_text(id, &text)?);
+            }
+            let Some(current) = fresh.as_ref().unwrap().iter().find(|d| {
+                d.message == diagnostic.message
+                    && convert::lsp_range_from_text_range(d.range.range, &lines)
+                        == Some(diagnostic.range)
+            }) else {
+                continue;
+            };
+            let edits = loads::remove_item(&root, &text, &lines, current.range.range)?;
+            if !edits.is_empty() {
+                fixes.push(action(
+                    format!("Remove unused load of {name}"),
+                    CodeActionKind::QUICKFIX,
+                    Some(vec![diagnostic]),
+                    edits,
+                ));
+            }
+            continue;
+        }
         let Some(name) = diagnostic
             .message
             .strip_prefix('"')
@@ -182,19 +255,12 @@ pub(crate) fn quick_fixes(
             .filter(|label| *label != &current.label)
         {
             let change = load_edit(&root, &lines, package(&current.label), label, name)?;
-            fixes.push(
-                CodeAction {
-                    title: format!("Load {name} from {label}"),
-                    kind: Some(CodeActionKind::QUICKFIX),
-                    diagnostics: Some(vec![diagnostic.clone()]),
-                    edit: Some(WorkspaceEdit {
-                        changes: Some(HashMap::from([(uri.clone(), vec![change])])),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
+            fixes.push(action(
+                format!("Load {name} from {label}"),
+                CodeActionKind::QUICKFIX,
+                Some(vec![diagnostic.clone()]),
+                vec![change],
+            ));
         }
     }
     Ok(Some(fixes))

@@ -27,12 +27,13 @@ Follow rust-analyzer's [search](https://github.com/rust-lang/rust-analyzer/blob/
 - [x] Show target labels, call names, source locations, explicit visibility and literal deprecation messages in completion and hover. Query Bazel for the kind and location of generated targets.
 - [ ] Add rule docs, effective visibility and macro provenance. Rank local and attribute-compatible labels first. Include external repositories and select conditions.
 - [x] Diagnose repeated literal target names on resolved rules and symbolic macros. Check a helper with the same name argument and two real rules in the CLI integration test.
-- [ ] Diagnose deprecated rules, attributes, macros and functions. Check incomplete workspaces for false positives.
+- [x] Diagnose explicit `Deprecated:` documentation on resolved rules, attributes, symbolic macros, functions and keyword parameters. Check aliases, missing modules and indented examples in the workspace integration test.
 
 ### 3. Quick fixes and refactoring
 
 - [ ] Add missing dependencies, create targets, correct labels and attributes, and suggest documented replacements for deprecated APIs.
-- [ ] Remove unused loads, merge and organize imports, convert label spelling and extract variables.
+- [x] Diagnose unused loads and recheck usage before removing a binding. Merge and sort adjacent, uncommented single-line loads via `source.organizeImports`. Check shadowing, stale diagnostics, comments and conflicting aliases.
+- [ ] Extend organization to multiline loads and attached comments. Convert label spelling and extract variables.
 - [ ] Move targets between packages and handle workspace/willRenameFiles. Check shadowing, ambiguity and multi-file edits before offering changes.
 
 ### 4. Bzlmod and bazelrc

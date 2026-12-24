@@ -367,7 +367,7 @@ impl Type {
         match self.ty.kind() {
             TyKind::BuiltinFunction(func) => Some(func.doc(db).clone()),
             TyKind::BuiltinType(ty, _) => Some(ty.doc(db).clone()),
-            TyKind::Function(def) => def.func().doc(db).map(|doc| doc.to_string()),
+            TyKind::Function(def) => def.func().doc(db).as_deref().map(str::to_owned),
             TyKind::IntrinsicFunction(func, _) => Some(func.doc(db).clone()),
             TyKind::Rule(rule) => rule.doc.as_ref().map(Box::to_string),
             TyKind::Provider(provider) | TyKind::ProviderInstance(provider) => provider.doc(db),
@@ -552,7 +552,7 @@ impl Callable {
 
     pub fn doc(&self, db: &dyn Db) -> Option<String> {
         match self.0 {
-            CallableInner::HirDef(ref def) => def.func().doc(db).map(|doc| doc.to_string()),
+            CallableInner::HirDef(ref def) => def.func().doc(db).as_deref().map(str::to_owned),
             CallableInner::BuiltinFunction(func) => Some(func.doc(db).clone()),
             CallableInner::IntrinsicFunction(func, _) => Some(func.doc(db).clone()),
             CallableInner::Rule(ref rule) => rule.doc.as_ref().map(Box::to_string),

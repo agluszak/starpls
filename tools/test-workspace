@@ -4,13 +4,13 @@
 import itertools
 import json
 import os
-from pathlib import Path
-import signal
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = (ROOT / ".bazelversion").read_text().strip()
@@ -25,6 +25,7 @@ class Client:
     def __init__(self, process, root):
         self.p = process
         self.root = root
+        self.diagnostics = {}
         self.ids = itertools.count(1)
 
     def send(self, method, params, **extra):
@@ -48,6 +49,10 @@ class Client:
                 headers[key.lower()] = value
             msg = json.loads(self.p.stdout.read(int(headers["content-length"])))
             if "method" in msg:
+                if msg["method"] == "textDocument/publishDiagnostics":
+                    self.diagnostics[msg["params"]["uri"]] = msg["params"][
+                        "diagnostics"
+                    ]
                 assert msg["method"] != "window/showMessage", msg
                 continue
             assert msg["id"] == seq and "error" not in msg, msg
@@ -58,21 +63,21 @@ class Client:
         self.doc = {"uri": path.as_uri()}
         self.send(
             "textDocument/didOpen",
-            dict(
-                textDocument=dict(
+            {
+                "textDocument": dict(
                     **self.doc,
                     languageId="bazelrc" if name == ".bazelrc" else "starlark",
                     text=path.read_text() if text is None else text,
                     version=1,
                 )
-            ),
+            },
         )
 
     def at(self, method, line, col):
         return self.request(
             "textDocument/" + method,
             textDocument=self.doc,
-            position=dict(line=line, character=col),
+            position={"line": line, "character": col},
         )
 
     def jump(self, line, col, suffix):
@@ -140,12 +145,12 @@ demo = rule(implementation = _impl, attrs = {
             macro.write_text(macro.read_text().replace("generated_one", target))
             client.send(
                 "textDocument/didChange",
-                dict(
-                    textDocument=dict(**macro_doc, version=2),
-                    contentChanges=[dict(text=macro.read_text())],
-                ),
+                {
+                    "textDocument": dict(**macro_doc, version=2),
+                    "contentChanges": [{"text": macro.read_text()}],
+                },
             )
-            client.send("textDocument/didSave", dict(textDocument=macro_doc))
+            client.send("textDocument/didSave", {"textDocument": macro_doc})
         deadline = time.monotonic() + 15
         while True:
             items = client.at("completion", 0, 11) or []
@@ -178,19 +183,20 @@ def check_workspace_symbols(client):
     client.open("virtual/BUILD", prefix + '"editor_only")\n')
     symbol = search("editor_only")[0]
     assert symbol["name"] == "//virtual:editor_only"
-    assert symbol["location"]["range"]["start"] == dict(
-        line=0, character=len(prefix.encode("utf-16-le")) // 2
-    )
+    assert symbol["location"]["range"]["start"] == {
+        "line": 0,
+        "character": len(prefix.encode("utf-16-le")) // 2,
+    }
     client.send(
         "textDocument/didChange",
-        dict(
-            textDocument=dict(**client.doc, version=2),
-            contentChanges=[dict(text='filegroup(name="updated_name")\n')],
-        ),
+        {
+            "textDocument": dict(**client.doc, version=2),
+            "contentChanges": [{"text": 'filegroup(name="updated_name")\n'}],
+        },
     )
     assert not search("editor_only")
     assert search("updated_name")[0]["name"] == "//virtual:updated_name"
-    client.send("textDocument/didClose", dict(textDocument=client.doc))
+    client.send("textDocument/didClose", {"textDocument": client.doc})
     assert not search("updated_name")
 
 
@@ -205,12 +211,12 @@ def check_package_refresh(client):
     build.write_text('filegroup(name="new_" + "target")\n')
     client.send(
         "textDocument/didChange",
-        dict(
-            textDocument=dict(**client.doc, version=2),
-            contentChanges=[dict(text=build.read_text())],
-        ),
+        {
+            "textDocument": dict(**client.doc, version=2),
+            "contentChanges": [{"text": build.read_text()}],
+        },
     )
-    client.send("textDocument/didSave", dict(textDocument=client.doc))
+    client.send("textDocument/didSave", {"textDocument": client.doc})
     client.open("check.bzl", 'x = "//sub:"\ny = "//:"\n')
     deadline = time.monotonic() + 15
     while True:
@@ -222,6 +228,74 @@ def check_package_refresh(client):
     assert "generated_two" not in labels
     assert "root_generated" in {item["label"] for item in client.at("completion", 1, 8)}
     shutil.rmtree(broken)
+
+
+def exercise_loads(client):
+    text = (
+        'load(":legacy.bzl", renamed = "old", spare = "other")\n'
+        'load(":legacy.bzl", "old_rule", "old_macro")\n'
+        'load(":original.bzl", "original")  # @unused\n'
+        'load(":missing.bzl", "old")\n'
+        'load(":legacy.bzl", "Info", "current")\n'
+        "result = renamed(old_arg = 1)\n"
+        'old_rule(name = "x", legacy = "a")\n'
+        'old_macro(name = "y", legacy = "b")\n'
+        "unknown = old(old_arg = 1)\n"
+        "typed = current()  # type: Info\n"
+        "def shadow(spare):\n    return spare\n"
+    )
+    client.open("caller.bzl", text)
+    uri = client.doc["uri"]
+    deadline = time.monotonic() + 8
+    while uri not in client.diagnostics:
+        client.request("textDocument/documentSymbol", textDocument=client.doc)
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    diagnostics = client.diagnostics[uri]
+    unused = [
+        d
+        for d in diagnostics
+        if 1 in d.get("tags", []) and "Unused load" in d["message"]
+    ]
+    assert [d["message"] for d in unused] == ['Unused load of "spare"'], diagnostics
+    deprecated = [d for d in diagnostics if 2 in d.get("tags", [])]
+    assert len(deprecated) == 6, diagnostics
+    assert {d["range"]["start"]["line"] for d in deprecated} == {5, 6, 7}
+
+    def actions(kind):
+        return client.request(
+            "textDocument/codeAction",
+            textDocument=client.doc,
+            range=unused[0]["range"],
+            context={"diagnostics": unused, "only": [kind]},
+        )
+
+    (fix,) = actions("quickfix")
+    (change,) = fix["edit"]["changes"][uri]
+    start, end = (change["range"][key]["character"] for key in ("start", "end"))
+    assert text[:start] + change["newText"] + text[end:] == text.replace(
+        ', spare = "other"', ""
+    ), change
+    (organize,) = actions("source.organizeImports")
+    edit, second = organize["edit"]["changes"][uri]
+    assert edit["range"]["end"]["line"] == 1
+    assert second["range"]["start"]["line"] == 3
+    assert (
+        second["newText"]
+        == 'load(":legacy.bzl", "Info", "current")\nload(":missing.bzl", "old")'
+    ), second
+    assert (
+        edit["newText"]
+        == 'load(":legacy.bzl", "old_macro", "old_rule", renamed = "old", spare = "other")'
+    ), edit
+    client.send(
+        "textDocument/didChange",
+        {
+            "textDocument": {**client.doc, "version": 2},
+            "contentChanges": [{"text": text + "used = spare\n"}],
+        },
+    )
+    assert not actions("quickfix")
 
 
 def exercise(client):
@@ -253,7 +327,7 @@ def exercise(client):
     saved = path.read_text()
     for alias in ("changed", "dep"):
         path.write_text(saved.replace('repo_name="dep"', f'repo_name="{alias}"'))
-        client.send("textDocument/didSave", dict(textDocument=module))
+        client.send("textDocument/didSave", {"textDocument": module})
         if alias == "changed":
             assert not client.at("definition", 2, 6)
         else:
@@ -281,7 +355,7 @@ def exercise(client):
             path.write_text("def added_symbol():\n    pass\n")
         else:
             path.unlink()
-        client.send("textDocument/didSave", dict(textDocument=client.doc))
+        client.send("textDocument/didSave", {"textDocument": client.doc})
         deadline = time.monotonic() + 10
         while ("added_symbol" in str(client.at("completion", 0, 12))) != exists:
             assert time.monotonic() < deadline, "stale index"
@@ -308,11 +382,38 @@ def exercise(client):
     assert target["tags"] == [1] and "documentation" not in target, target
     resolved = client.request("completionItem/resolve", **target)
     assert "Use new_lib" in resolved["documentation"]["value"], resolved
+    exercise_loads(client)
     client.request("shutdown")
     client.send("exit", {})
 
 
 def main(root):
+    (root / "caller.bzl").write_text("")
+    (root / "legacy.bzl").write_text('''def old(old_arg):
+    """Deprecated: Use new instead.
+
+    Args:
+        old_arg: Deprecated: Use new_arg.
+    """
+    return old_arg
+
+other = 1
+Info = provider()
+
+def current():
+    """Current API.
+
+    Example:
+        Deprecated: this is an example, not a warning.
+    """
+    return Info()
+
+def _impl(ctx):
+    pass
+
+old_rule = rule(implementation = _impl, doc = "Deprecated: Use new_rule.", attrs = {"legacy": attr.string(doc = "Deprecated: Use current.")})
+old_macro = macro(implementation = _impl, doc = "Deprecated: Use new_macro.", attrs = {"legacy": attr.string(doc = "Deprecated: Use current.")})
+''')
     (root / "local").mkdir()
     (root / ".bazelversion").write_text(PIN + "\n")
     (root / "MODULE.bazel").write_text(
@@ -387,6 +488,7 @@ def main(root):
         )
         check = subprocess.run(
             [SERVER, "check", "duplicates/BUILD"],
+            check=False,
             cwd=root,
             env=env,
             text=True,
