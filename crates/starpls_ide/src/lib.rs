@@ -337,6 +337,29 @@ impl Analysis {
         labels.extend(add.iter().cloned());
     }
 
+    /// Share the editor parse and UTF-16 line map with workspace indexing.
+    pub fn parsed_file(&self, id: FileId) -> Option<(starpls_syntax::SyntaxNode, &LineIndex)> {
+        let file = self.db.get_file(id)?;
+        Some((
+            starpls_common::parse(&self.db, file).syntax(&self.db),
+            starpls_common::line_index(&self.db, file),
+        ))
+    }
+
+    pub fn replace_package_targets(&mut self, package: &str, targets: Vec<String>) {
+        let prefix = format!("{package}:");
+        let labels = Arc::make_mut(&mut self.db.all_workspace_targets);
+        let old: Vec<_> = labels
+            .range(prefix.clone()..)
+            .take_while(|label| label.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for label in old {
+            labels.remove(&label);
+        }
+        labels.extend(targets);
+    }
+
     pub fn set_all_workspace_targets(&mut self, targets: Vec<String>) {
         self.db.set_all_workspace_targets(targets);
     }

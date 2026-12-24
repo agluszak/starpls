@@ -14,8 +14,6 @@ use lsp_types::RenameParams;
 use lsp_types::TextEdit;
 use lsp_types::Uri;
 use lsp_types::WorkspaceEdit;
-use starpls_bazel::label::RepoKind;
-use starpls_bazel::Label;
 use starpls_syntax::ast::AstNode;
 use starpls_syntax::ast::AstToken;
 use starpls_syntax::ast::{self};
@@ -28,8 +26,10 @@ use crate::convert;
 use crate::document::DocumentSource;
 use crate::server::ServerSnapshot;
 use crate::utils;
+use crate::workspace::absolute;
 use crate::workspace::binding;
 use crate::workspace::is_build;
+use crate::workspace::module;
 use crate::workspace::target;
 
 fn source(snapshot: &ServerSnapshot, path: &Path) -> anyhow::Result<String> {
@@ -51,29 +51,6 @@ fn edit(lines: &LineIndex, range: TextRange, text: String) -> anyhow::Result<Tex
         convert::lsp_range_from_text_range(range, lines).context("invalid edit range")?,
         text,
     ))
-}
-
-fn absolute(label: &str, package: &str) -> Option<String> {
-    let parsed = Label::parse(label).ok()?;
-    if parsed.kind() != RepoKind::Current {
-        return None;
-    }
-    Some(format!(
-        "{}:{}",
-        if parsed.is_relative() {
-            package.to_owned()
-        } else {
-            format!("//{}", parsed.package())
-        },
-        parsed.target()
-    ))
-}
-
-fn module(load: &ast::LoadStmt, package: &str) -> Option<String> {
-    absolute(
-        &ast::String::cast(load.module()?.name()?)?.value()?,
-        package,
-    )
 }
 
 fn load_edit(
@@ -432,6 +409,14 @@ pub(crate) fn rename(
     };
     let mut changes: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
     for (path, info) in &workspace.files {
+        // Only a direct load can refer to this export. A re-export creates
+        // a separate binding whose users keep their current spelling.
+        if let Symbol::Export(file, _) = &symbol
+            && file != &info.label
+            && !info.loads.contains(file)
+        {
+            continue;
+        }
         let text = source(snapshot, path)?;
         if !text.contains(old) {
             continue;
@@ -544,6 +529,31 @@ mod tests {
             analysis_snapshot: analysis.snapshot(),
             document_manager: Arc::new(parking_lot::RwLock::new(docs)),
         }
+    }
+
+    #[test]
+    fn export_rename_skips_unrelated_files() {
+        let mut snapshot = fixture();
+        let root = snapshot.workspace.root.clone();
+        let unrelated = root.join("unreadable.bzl");
+        let summary = summarize(&root, &unrelated, "def answer():\n    pass\n").unwrap();
+        // This unrelated file is indexed but absent from disk and editor.
+        Arc::make_mut(&mut snapshot.workspace)
+            .files
+            .insert(unrelated, summary);
+        let edits = rename(
+            &snapshot,
+            serde_json::from_value(json!({
+                "textDocument": {"uri": convert::uri_from_path(root.join("defs.bzl")).unwrap()},
+                "position": {"line":0,"character":5}, "newName":"result"
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+        .unwrap()
+        .changes
+        .unwrap();
+        assert_eq!(edits.len(), 3);
     }
 
     #[test]

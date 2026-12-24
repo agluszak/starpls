@@ -65,7 +65,7 @@ pub trait BazelClient: Send + Sync + 'static {
     fn clear_repo_mappings(&self);
     fn mapping_pending(&self, repo: &str) -> bool;
     fn repo_mapping_keys(&self, from_repo: &str) -> anyhow::Result<Vec<String>>;
-    fn query_all_workspace_targets(&self) -> anyhow::Result<Vec<String>>;
+    fn query_workspace_targets(&self, package: Option<&str>) -> anyhow::Result<Vec<String>>;
     fn fetch_repo(&self, repo: &str) -> anyhow::Result<()>;
 }
 
@@ -244,12 +244,13 @@ impl BazelClient for BazelCLI {
             .collect())
     }
 
-    fn query_all_workspace_targets(&self) -> anyhow::Result<Vec<String>> {
+    fn query_workspace_targets(&self, package: Option<&str>) -> anyhow::Result<Vec<String>> {
+        let pattern = package.map_or_else(|| "//...".to_owned(), |pkg| format!("{pkg}:*"));
         let output = self.run_command([
             "query",
             "--noshow_progress",
             "--order_output=no",
-            "kind('.* rule', //...)",
+            &format!("kind('.* rule', '{pattern}')"),
         ])?;
         Ok(str::from_utf8(&output)?
             .lines()

@@ -1,8 +1,67 @@
 # Starpls engineering notes
 
+## Bazel IDE roadmap
+
+Keep semantic features in Starpls and expose them through standard LSP requests. Let Zed handle file notifications, editing and presentation. Use Bazel for authoritative graph data and preserve editor results for unsaved buffers. Keep Linux amd64 as the first verification platform.
+
+### 1. Incremental analysis and responsiveness
+
+- [ ] Measure cold and warm startup, memory, completion and edit-to-diagnostics latency on a large checkout. Record scan, search and cancellation costs separately.
+- [x] Reuse Salsa's parse and line index for editor summaries. Share declarations and locations with workspace search.
+- [ ] Evaluate tracking the summaries themselves in Salsa and reusing semantic queries for closed files. Measure before adding persistent storage or an FST.
+- [x] Scope ordinary BUILD saves to one package and preserve other packages. The live test uses an invalid neighboring package and checks both generated label removal and retention.
+- [ ] Exercise simultaneous saves, package creation and deletion, unsaved edits during a query and failures in the edited package. Batch multi-package changes without a full refresh.
+- [ ] Scope .bzl refreshes using load relationships and Bazel's rbuildfiles where available. Fall back to a full query for uncertain or structural changes. Avoid duplicate scans on clients without watchers.
+- [x] Limit export rename to definitions and direct loaders. Tests cover unreadable unrelated files, alias preservation and shadowed names.
+- [ ] Narrow label rename and reference candidates by scope, then verify matches semantically. Preserve aliases and reject ambiguous edits.
+- [ ] Cancel obsolete work, bound background Bazel requests, keep the last successful metadata on failure and defer expensive completion documentation.
+
+Follow rust-analyzer's [search](https://github.com/rust-lang/rust-analyzer/blob/master/crates/ide-db/src/search.rs) and [symbol index](https://github.com/rust-lang/rust-analyzer/blob/master/crates/ide-db/src/symbol_index.rs) designs. Prefer [Bazel queries](https://bazel.build/query/language) over reconstructing the dependency graph.
+
+### 2. Bazel intelligence and workspace search
+
+- [x] Search literal BUILD targets and top-level Starlark definitions with workspace/symbol. Check closed files, unsaved edits, exclusions and UTF-16 locations.
+- [ ] Add generated target locations, distinguish rules, macros, providers and extensions, and search named rc configurations.
+- [ ] Show rule kind, package, docs, visibility, definition and generating macro in label completion and hover. Rank local and attribute-compatible labels first. Include external repositories and select conditions.
+- [ ] Diagnose duplicate targets and deprecated rules, attributes, macros and functions. Check incomplete workspaces for false positives.
+
+### 3. Quick fixes and refactoring
+
+- [ ] Add missing dependencies, create targets, correct labels and attributes, and suggest documented replacements for deprecated APIs.
+- [ ] Remove unused loads, merge and organize imports, convert label spelling and extract variables.
+- [ ] Move targets between packages and handle workspace/willRenameFiles. Check shadowing, ambiguity and multi-file edits before offering changes.
+
+### 4. Bzlmod and bazelrc
+
+- [ ] Complete modules and versions using configured registries, cache metadata for offline use, show docs and yanked versions and offer upgrade edits.
+- [ ] Explain requested vs resolved versions and transitive dependencies. Complete extensions and generated repos. Resolve include files, overrides, nested repositories and apparent/canonical names.
+- [ ] Parse quotes, escapes, continuations and comments in rc files. Validate commands and flags against the selected Bazel version, complete values and build settings and diagnose deprecations.
+- [ ] Navigate imports and named configurations, support references and rename, report cycles and preview effective configurations.
+
+### 5. Type system
+
+- [ ] Infer providers and fields, symbolic macro attributes, select branches, depset elements, dictionary keys and cross-module returns.
+- [ ] Improve narrowing through type checks, truthiness, boolean expressions, fail and loops. Infer aspect, transition and toolchain contexts.
+- [ ] Use docstrings for signatures and verify generated API types and defaults against Bazel sources.
+
+### 6. Editor integration
+
+- [ ] Provide inferred type and positional parameter hints, semantic tokens, and document links for labels, loads, modules and rc imports. Check navigation and highlighting in Zed.
+- [ ] Improve outline grouping and symbol presentation in the extension.
+
+Build/run tasks, build-event diagnostics and snippets are outside this roadmap.
+
 ## Workspace indexing
 
-The optimized scan of 5,000 local BUILD files with 50,000 literal targets took 134 ms. Five cancellations after 50 ms took 97–123 microseconds from signal to worker return. The scanner checks cancellation between directory entries. A single large file or a slow filesystem can increase latency.
+An optimized Linux amd64 run over 5,000 synthetic BUILD files with 50,000 literal targets took 112 ms before indexing symbol locations and 133 ms afterward. Five cancellations after 50 ms took 70–101 microseconds from signal to worker return. The scanner checks cancellation between directory entries. A single large file or a slow filesystem can increase latency.
+
+| In-memory search | Results | Time |
+| --- | ---: | ---: |
+| `target_8` | 256 (limit) | 0.17 ms |
+| `pkg4194:t9` | 1 | 2.25 ms |
+| `missing` | 0 | 1.16 ms |
+
+These are single observations excluding LSP serialization and transport. Search walks the existing summaries, ranks exact and prefix matches before subsequences and caps the result size. Revisit this choice if real workspaces show slow searches.
 
 Reproduce with `bazelisk test -c opt //crates/starpls:starpls_test --test_arg=--ignored --test_arg=benchmark_scan --test_arg=--nocapture --test_output=all`.
 

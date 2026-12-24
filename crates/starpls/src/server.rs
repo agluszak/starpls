@@ -43,8 +43,8 @@ use crate::task_pool::TaskPoolHandle;
 pub(crate) enum TargetQuery {
     #[default]
     Idle,
-    Running,
-    Invalidated,
+    Running(Option<String>),
+    Invalidated(Option<String>),
 }
 
 pub(crate) struct Server {
@@ -227,6 +227,7 @@ impl Server {
         }
 
         let mut prelude_file = None;
+        let mut sources = Vec::new();
 
         for (file_id, change_kind) in changes {
             let document = match document_manager.get(file_id) {
@@ -242,10 +243,8 @@ impl Server {
                     .workspace
                     .exclusions
                     .allows(&self.workspace.root, &path)
-                && let Some(summary) =
-                    crate::workspace::summarize(&self.workspace.root, &path, &document.contents)
             {
-                Arc::make_mut(&mut self.workspace).update(path, summary, &mut self.analysis);
+                sources.push((file_id, path));
             }
             match change_kind {
                 DocumentChangeKind::Create => {
@@ -276,6 +275,15 @@ impl Server {
 
         // Apply the change to our analyzer. This will cancel any affected active Salsa operations.
         self.analysis.apply_change(change);
+        for (id, path) in sources {
+            if let Some((syntax, lines)) = self.analysis.parsed_file(id)
+                && let Some(summary) =
+                    crate::workspace::summarize_parsed(&self.workspace.root, &path, syntax, lines)
+                && self.workspace.files.get(&path) != Some(&summary)
+            {
+                Arc::make_mut(&mut self.workspace).update(path, summary, &mut self.analysis);
+            }
+        }
         if let Some(prelude_file) = prelude_file {
             self.analysis.set_bazel_prelude_file(prelude_file);
         }
@@ -350,19 +358,37 @@ impl Server {
         });
     }
 
-    pub(crate) fn refresh_all_workspace_targets(&mut self) {
+    // A BUILD edit only changes the rules declared by that package. Keep
+    // broader queries for structural changes and shared Starlark definitions.
+    pub(crate) fn refresh_saved_targets(&mut self, path: &Path) {
+        let package = self
+            .workspace
+            .files
+            .get(path)
+            .filter(|_| crate::workspace::is_build(path))
+            .map(|entry| entry.package().to_owned())
+            .filter(|pkg| !pkg.contains('\'') && !pkg.ends_with("/..."));
+        self.refresh_targets(package);
+    }
+
+    pub(crate) fn refresh_targets(&mut self, package: Option<String>) {
         if self.workspace.root.as_os_str().is_empty() {
             return;
         }
-        if self.target_query != TargetQuery::Idle {
-            self.target_query = TargetQuery::Invalidated;
-            return;
+        match &self.target_query {
+            TargetQuery::Idle => {}
+            TargetQuery::Running(active) | TargetQuery::Invalidated(active) => {
+                // A stale result is discarded, so its scope must be covered by the retry.
+                self.target_query =
+                    TargetQuery::Invalidated(if active == &package { package } else { None });
+                return;
+            }
         }
         let client = self.bazel_client.clone();
-        self.target_query = TargetQuery::Running;
+        self.target_query = TargetQuery::Running(package.clone());
         self.task_pool_handle.spawn(move || {
             let targets = client
-                .query_all_workspace_targets()
+                .query_workspace_targets(package.as_deref())
                 .map_err(|err| {
                     error!("failed to query workspace targets: {err}");
                 })

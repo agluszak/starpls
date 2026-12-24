@@ -155,6 +155,63 @@ demo = rule(implementation = _impl, attrs = {
             assert "generated_one" not in labels
 
 
+def check_workspace_symbols(client):
+    def search(query):
+        return client.request("workspace/symbol", query=query)
+
+    assert search("EXAMPLE")[0]["name"] == "//:example"
+    assert search("origl")[0]["location"]["uri"].endswith("/original.bzl")
+    assert not search("value")  # Nested local module is excluded.
+    prefix = 'filegroup(srcs = ["🐈"], name = '
+    client.open("virtual/BUILD", prefix + '"editor_only")\n')
+    symbol = search("editor_only")[0]
+    assert symbol["name"] == "//virtual:editor_only"
+    assert symbol["location"]["range"]["start"] == dict(
+        line=0, character=len(prefix.encode("utf-16-le")) // 2
+    )
+    client.send(
+        "textDocument/didChange",
+        dict(
+            textDocument=dict(**client.doc, version=2),
+            contentChanges=[dict(text='filegroup(name="updated_name")\n')],
+        ),
+    )
+    assert not search("editor_only")
+    assert search("updated_name")[0]["name"] == "//virtual:updated_name"
+    client.send("textDocument/didClose", dict(textDocument=client.doc))
+    assert not search("updated_name")
+
+
+def check_package_refresh(client):
+    # A full query would fail here. Only the edited package needs to load.
+    root = client.root
+    broken = root / "broken"
+    broken.mkdir()
+    (broken / "BUILD").write_text("invalid(\n")
+    build = root / "sub/BUILD.bazel"
+    client.open("sub/BUILD.bazel")
+    build.write_text('filegroup(name="new_" + "target")\n')
+    client.send(
+        "textDocument/didChange",
+        dict(
+            textDocument=dict(**client.doc, version=2),
+            contentChanges=[dict(text=build.read_text())],
+        ),
+    )
+    client.send("textDocument/didSave", dict(textDocument=client.doc))
+    client.open("check.bzl", 'x = "//sub:"\ny = "//:"\n')
+    deadline = time.monotonic() + 15
+    while True:
+        labels = {item["label"] for item in client.at("completion", 0, 11) or []}
+        if "new_target" in labels:
+            break
+        assert time.monotonic() < deadline, labels
+        time.sleep(0.1)
+    assert "generated_two" not in labels
+    assert "root_generated" in {item["label"] for item in client.at("completion", 1, 8)}
+    shutil.rmtree(broken)
+
+
 def exercise(client):
     root = client.root
     client.request("initialize", rootUri=root.as_uri(), capabilities={})
@@ -206,6 +263,8 @@ def exercise(client):
             assert time.monotonic() < deadline, "stale index"
             time.sleep(0.05)
     check_defaults(client)
+    check_workspace_symbols(client)
+    check_package_refresh(client)
     client.request("shutdown")
     client.send("exit", {})
 
@@ -226,7 +285,7 @@ def main(root):
     (root / "local/MODULE.bazel").write_text('module(name="local",version="1.0")\n')
     (root / "local/defs.bzl").write_text("def value():\n    return 17\n")
     (root / "BUILD.bazel").write_text(
-        'exports_files(["ext.bzl"])\nfilegroup(name="example", srcs=["main.bzl"])\n'
+        'exports_files(["ext.bzl"])\nfilegroup(name="example", srcs=["main.bzl"])\nfilegroup(name="root_" + "generated")\n'
     )
     (root / "rules.bzl").write_text(
         'def generate():\n    native.filegroup(name="generated_one")\n'

@@ -249,7 +249,12 @@ impl Server {
                                 .and_then(|id| docs.get(id))
                                 .is_some_and(|doc| doc.contents.contains('@'))
                     })));
-        if waiting || (req.method == "textDocument/rename" && !self.workspace.ready) {
+        if waiting
+            || (matches!(
+                req.method.as_str(),
+                "textDocument/rename" | "workspace/symbol"
+            ) && !self.workspace.ready)
+        {
             self.deferred_requests.push(req);
             return;
         }
@@ -259,6 +264,7 @@ impl Server {
             .on::<lsp_types::request::Rename>(crate::actions::rename)
             .on::<lsp_types::request::CodeActionRequest>(crate::actions::quick_fixes)
             .on::<lsp_types::request::Completion>(requests::completion)
+            .on::<lsp_types::request::WorkspaceSymbolRequest>(requests::workspace_symbols)
             .on::<lsp_types::request::DocumentSymbolRequest>(requests::document_symbols)
             .on::<lsp_types::request::GotoDefinition>(requests::goto_definition)
             .on::<lsp_types::request::GotoDeclaration>(requests::goto_definition)
@@ -294,9 +300,14 @@ impl Server {
                 for id in docs.open_files() {
                     let path = docs.lookup_by_file_id(id);
                     if workspace.exclusions.allows(&workspace.root, &path)
-                        && let Some(doc) = docs.get(id)
-                        && let Some(summary) =
-                            crate::workspace::summarize(&workspace.root, &path, &doc.contents)
+                        && crate::workspace::is_source(&path)
+                        && let Some((syntax, lines)) = self.analysis.parsed_file(id)
+                        && let Some(summary) = crate::workspace::summarize_parsed(
+                            &workspace.root,
+                            &path,
+                            syntax,
+                            lines,
+                        )
                     {
                         entries.insert(path, summary);
                     }
@@ -319,7 +330,7 @@ impl Server {
                 let first_scan = !workspace.ready;
                 workspace.ready = true;
                 if first_scan {
-                    self.refresh_all_workspace_targets();
+                    self.refresh_targets(None);
                 }
                 self.resume_requests();
             }
@@ -409,27 +420,39 @@ impl Server {
             }
             Task::WorkspaceTargets(targets) => {
                 use crate::server::TargetQuery;
-                if std::mem::take(&mut self.target_query) == TargetQuery::Invalidated {
-                    // Coalesce all edits during a query and discard its stale result.
-                    self.refresh_all_workspace_targets();
-                } else if let Some(targets) = targets {
-                    self.analysis.set_all_workspace_targets(targets);
+                let package = match std::mem::take(&mut self.target_query) {
+                    TargetQuery::Invalidated(scope) => return self.refresh_targets(scope),
+                    TargetQuery::Running(scope) => scope,
+                    TargetQuery::Idle => unreachable!(),
+                };
+                if let Some(targets) = targets {
+                    if let Some(pkg) = &package {
+                        self.analysis.replace_package_targets(pkg, targets);
+                    } else {
+                        self.analysis.set_all_workspace_targets(targets);
+                    }
                     // The disk query can finish after an unsaved rename. Remove
                     // the disk version of each open BUILD before overlaying the editor.
                     let docs = self.document_manager.read();
                     for id in docs.open_files() {
                         let path = docs.lookup_by_file_id(id);
                         if crate::workspace::is_build(&path)
-                            && self.workspace.files.contains_key(&path)
-                            && let Ok(text) = std::fs::read_to_string(&path)
-                            && let Some(disk) =
-                                crate::workspace::summarize(&self.workspace.root, &path, &text)
+                            && let Some(file) = self.workspace.files.get(&path)
+                            && package.as_deref().is_none_or(|pkg| file.package() == pkg)
                         {
-                            self.analysis.update_targets(&disk.targets, &[]);
+                            let disk = std::fs::read_to_string(&path).ok().and_then(|text| {
+                                crate::workspace::summarize(&self.workspace.root, &path, &text)
+                            });
+                            let remove = disk
+                                .as_ref()
+                                .map_or(&[][..], |info| info.targets.as_slice());
+                            self.analysis.update_targets(remove, &file.targets);
                         }
                     }
-                    for file in self.workspace.files.values() {
-                        self.analysis.update_targets(&[], &file.targets);
+                    if package.is_none() {
+                        for file in self.workspace.files.values() {
+                            self.analysis.update_targets(&[], &file.targets);
+                        }
                     }
                 }
             }

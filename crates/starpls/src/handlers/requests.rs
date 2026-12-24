@@ -276,3 +276,25 @@ fn to_markup_doc(doc: String) -> lsp_types::Documentation {
         value: doc,
     })
 }
+
+pub(crate) fn workspace_symbols(
+    snapshot: &ServerSnapshot,
+    params: lsp_types::WorkspaceSymbolParams,
+) -> anyhow::Result<Option<lsp_types::WorkspaceSymbolResponse>> {
+    use lsp_types::Location;
+    use lsp_types::SymbolInformation;
+    use lsp_types::WorkspaceSymbolResponse;
+    let mut results = Vec::new();
+    for (path, file, symbol) in crate::workspace::search(&snapshot.workspace.files, &params.query) {
+        #[allow(deprecated)]
+        results.push(SymbolInformation {
+            name: symbol.name.clone(),
+            kind: symbol.kind,
+            tags: None,
+            deprecated: None,
+            location: Location::new(convert::uri_from_path(path)?, symbol.range),
+            container_name: Some(file.label.clone()),
+        });
+    }
+    Ok(Some(WorkspaceSymbolResponse::Flat(results)))
+}

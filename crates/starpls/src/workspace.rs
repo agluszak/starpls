@@ -3,7 +3,12 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use line_index::LineIndex;
+use lsp_types::SymbolKind;
+use starpls_bazel::label::RepoKind;
+use starpls_bazel::Label;
 use starpls_syntax::ast::AstNode;
+use starpls_syntax::ast::AstToken;
 use starpls_syntax::ast::{self};
 use starpls_syntax::parse_module;
 use starpls_syntax::SyntaxNode;
@@ -68,7 +73,7 @@ impl Workspace {
         if let Some(old) = &old {
             self.remove_exports(old);
         }
-        for name in &entry.exports {
+        for name in entry.exports() {
             self.exports
                 .entry(name.clone())
                 .or_default()
@@ -80,7 +85,7 @@ impl Workspace {
         }
     }
     fn remove_exports(&mut self, old: &Summary) {
-        for name in &old.exports {
+        for name in old.exports() {
             if let Some(labels) = self.exports.get_mut(name) {
                 labels.remove(&old.label);
                 if labels.is_empty() {
@@ -94,8 +99,29 @@ impl Workspace {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Summary {
     pub targets: Vec<String>,
-    pub exports: Vec<String>,
+    pub symbols: Vec<Symbol>,
+    pub loads: Vec<String>,
     pub label: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Symbol {
+    pub name: String,
+    pub kind: SymbolKind,
+    pub range: lsp_types::Range,
+}
+
+impl Summary {
+    pub fn package(&self) -> &str {
+        self.label.split_once(':').unwrap().0
+    }
+
+    fn exports(&self) -> impl Iterator<Item = &String> {
+        self.symbols
+            .iter()
+            .filter(|s| self.targets.is_empty() && !s.name.starts_with('_'))
+            .map(|s| &s.name)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -229,6 +255,29 @@ pub(crate) fn package(root: &Path, path: &Path) -> Option<PathBuf> {
         .map(Path::to_owned)
 }
 
+pub(crate) fn absolute(label: &str, package: &str) -> Option<String> {
+    let parsed = Label::parse(label).ok()?;
+    if parsed.kind() != RepoKind::Current {
+        return None;
+    }
+    Some(format!(
+        "{}:{}",
+        if parsed.is_relative() {
+            package.to_owned()
+        } else {
+            format!("//{}", parsed.package())
+        },
+        parsed.target()
+    ))
+}
+
+pub(crate) fn module(load: &ast::LoadStmt, package: &str) -> Option<String> {
+    absolute(
+        &ast::String::cast(load.module()?.name()?)?.value()?,
+        package,
+    )
+}
+
 pub(crate) fn target(node: SyntaxNode) -> Option<ast::String> {
     let call = ast::CallExpr::cast(node)?;
     call.arguments()?.arguments().find_map(|arg| {
@@ -262,6 +311,20 @@ pub(crate) fn summarize(root: &Path, path: &Path, text: &str) -> Option<Arc<Summ
     if root.as_os_str().is_empty() || !is_source(path) || !path.starts_with(root) {
         return None;
     }
+    summarize_parsed(
+        root,
+        path,
+        parse_module(text, &mut |_| {}).syntax(),
+        &LineIndex::new(text),
+    )
+}
+
+pub(crate) fn summarize_parsed(
+    root: &Path,
+    path: &Path,
+    syntax: SyntaxNode,
+    lines: &LineIndex,
+) -> Option<Arc<Summary>> {
     let build = is_build(path);
     let dir = if build {
         path.parent()?.to_owned()
@@ -274,16 +337,30 @@ pub(crate) fn summarize(root: &Path, path: &Path, text: &str) -> Option<Arc<Summ
         label: format!("//{pkg}:{file}"),
         ..Default::default()
     };
-    for node in parse_module(text, &mut |_| {}).syntax().children() {
-        if build {
-            if let Some(name) = target(node).and_then(|s| s.value()) {
-                info.targets.push(format!("//{pkg}:{name}"));
+    for node in syntax.children() {
+        if let Some(load) = ast::LoadStmt::cast(node.clone()) {
+            if let Some(label) = module(&load, info.package()) {
+                info.loads.push(label);
             }
-        } else if let Some(name) = binding(node) {
-            let name = name.text().to_string();
-            if !name.starts_with('_') {
-                info.exports.push(name);
-            }
+            continue;
+        }
+        let (name, kind, span) = if build {
+            let Some(token) = target(node) else { continue };
+            let Some(name) = token.value() else { continue };
+            let label = format!("//{pkg}:{name}");
+            info.targets.push(label.clone());
+            (label, SymbolKind::OBJECT, token.syntax().text_range())
+        } else {
+            let kind = if ast::DefStmt::can_cast(node.kind()) {
+                SymbolKind::FUNCTION
+            } else {
+                SymbolKind::VARIABLE
+            };
+            let Some(name) = binding(node) else { continue };
+            (name.text().to_string(), kind, name.text_range())
+        };
+        if let Some(range) = crate::convert::lsp_range_from_text_range(span, lines) {
+            info.symbols.push(Symbol { name, kind, range });
         }
     }
     Some(Arc::new(info))
@@ -337,6 +414,15 @@ fn benchmark_scan() {
     let index = scan(&root, &exclusions, || false);
     assert_eq!(index.len(), 5000);
     eprintln!("full {:?}", start.elapsed());
+    for query in ["target_8", "pkg4194:t9", "missing"] {
+        let start = Instant::now();
+        let hits = search(&index, query);
+        eprintln!(
+            "search {query} {:?} ({} results)",
+            start.elapsed(),
+            hits.len()
+        );
+    }
     for _ in 0..5 {
         let cancel = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -353,4 +439,46 @@ fn benchmark_scan() {
         });
     }
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Rank exact and prefix matches before subsequences, including unqualified target names.
+pub(crate) fn search<'a>(
+    files: &'a Entries,
+    query: &str,
+) -> Vec<(&'a Path, &'a Summary, &'a Symbol)> {
+    const LIMIT: usize = 256;
+    let mut buckets = [const { Vec::new() }; 3];
+    'files: for (path, file) in files {
+        for symbol in &file.symbols {
+            let name = &symbol.name;
+            let short = name.rsplit(':').next().unwrap();
+            let rank = if query.is_empty()
+                || short.eq_ignore_ascii_case(query)
+                || name.eq_ignore_ascii_case(query)
+            {
+                0
+            } else if [short, name].iter().any(|s| {
+                s.get(..query.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(query))
+            }) {
+                1
+            } else {
+                let mut chars = name.chars();
+                if !query
+                    .chars()
+                    .all(|q| chars.any(|c| c.eq_ignore_ascii_case(&q)))
+                {
+                    continue;
+                }
+                2
+            };
+            if buckets[rank].len() < LIMIT {
+                buckets[rank].push((path.as_path(), file.as_ref(), symbol));
+            }
+            if buckets[0].len() == LIMIT {
+                break 'files;
+            }
+        }
+    }
+    buckets.into_iter().flatten().take(LIMIT).collect()
 }

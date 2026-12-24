@@ -21,6 +21,10 @@ pub(crate) fn did_close_text_document(
 ) -> anyhow::Result<()> {
     let path = convert::path_buf_from_url(&params.text_document.uri)?;
     server.document_manager.write().close(&path);
+    // A discarded new buffer has no on-disk summary to restore.
+    if server.workspace.files.contains_key(&path) && matches!(path.try_exists(), Ok(false)) {
+        std::sync::Arc::make_mut(&mut server.workspace).remove(&path, &mut server.analysis);
+    }
     Ok(())
 }
 
@@ -59,7 +63,7 @@ pub(crate) fn did_save_text_document(
         invalidate_modules(server);
     }
     if module || exclusions || crate::workspace::is_source(&path) {
-        server.refresh_all_workspace_targets();
+        server.refresh_saved_targets(&path);
     }
     Ok(())
 }
@@ -113,7 +117,7 @@ pub(crate) fn watched_files(
     use crate::document::DocumentSource;
     use crate::workspace;
     let mut rescan = !server.workspace.ready;
-    let mut sources = false;
+    let mut sources = Vec::new();
     let mut modules = false;
     let mut stale = vec![];
     for change in params.changes {
@@ -133,6 +137,10 @@ pub(crate) fn watched_files(
         {
             continue;
         }
+        if workspace::is_build(&path) && change.typ != lsp_types::FileChangeType::CHANGED {
+            // Adding or deleting a BUILD changes the package of descendant .bzl files.
+            rescan = true;
+        }
         let docs = server.document_manager.read();
         if let Some(id) = docs.lookup_by_path_buf(&path) {
             if docs
@@ -151,7 +159,7 @@ pub(crate) fn watched_files(
         {
             modules = true;
         } else if workspace::is_source(&path) {
-            sources = true;
+            sources.push(path.clone());
             let workspace = std::sync::Arc::make_mut(&mut server.workspace);
             if change.typ == lsp_types::FileChangeType::DELETED {
                 workspace.remove(&path, &mut server.analysis);
@@ -174,8 +182,10 @@ pub(crate) fn watched_files(
     if modules {
         invalidate_modules(server);
     }
-    if modules || sources || rescan {
-        server.refresh_all_workspace_targets();
+    if modules || rescan || sources.len() > 1 {
+        server.refresh_targets(None);
+    } else if let Some(path) = sources.first() {
+        server.refresh_saved_targets(path);
     }
     Ok(())
 }
