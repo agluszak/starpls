@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Compare handwritten keyword names with the pinned Bazel annotations."""
+
+import json
+from pathlib import Path
+import re
+import sys
+
+data = Path(__file__).resolve().parents[1] / "crates/starpls_bazel/data"
+lib = Path(sys.argv[1]) / "src/main/java/com/google/devtools/build/lib"
+sources = {
+    "build": "packages/BuildGlobals",
+    "repo": "packages/RepoFileGlobals",
+    "vendor": "packages/VendorFileGlobals",
+    "bzl": "starlarkbuildapi/repository/RepositoryModuleApi",
+    "module-bazel": "bazel/bzlmod/ModuleFileGlobals",
+    "cquery": "query2/cquery/StarlarkOutputFormatterCallback",
+    "cc_common": "starlarkbuildapi/cpp/CcModuleApi",
+}
+package_args = (lib / "packages/PackageArgs.java").read_text()
+package_keys = set(
+    re.findall(r'"(\w+)"', " ".join(re.findall(r"case (.*?) ->", package_args)))
+)
+errors = []
+for group, source in sources.items():
+    if group == "cc_common":
+        entries = json.loads((data / "missingModuleFields.json").read_text())[group]
+    else:
+        entries = json.loads((data / f"{group}.builtins.json").read_text())["builtins"]
+    text = (lib / (source + ".java")).read_text()
+    methods = {}
+    for section in text.split("@StarlarkMethod(")[1:]:
+        name = re.search(r'name\s*=\s*"(\w+)"', section)
+        if name:
+            params = methods.setdefault(name[1], set())
+            for param in section.split("@Param(")[1:]:
+                key = re.search(r'name\s*=\s*"(\w+)"', param)
+                if key and not (group == "cc_common" and "documented = false" in param):
+                    params.add(key[1])
+    for entry in entries:
+        name = entry["name"]
+        # include is a special MODULE directive. Archive and git overrides
+        # forward arbitrary kwargs to repository rules.
+        if name in ("include", "archive_override", "git_override"):
+            continue
+        expected = package_keys if name in ("package", "repo") else methods.get(name)
+        actual = {p["name"] for p in entry["callable"]["params"]}
+        if actual != expected:
+            errors.append(
+                f"{group}.{name}: missing {(expected or set()) - actual}, extra {actual - (expected or set())}"
+            )
+if errors:
+    sys.exit("\n".join(errors))

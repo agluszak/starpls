@@ -27,7 +27,9 @@ impl<T> TaskPool<T> {
     {
         self.inner.spawn({
             let sender = self.sender.clone();
-            move || sender.send(f()).unwrap()
+            move || {
+                let _ = sender.send(f());
+            }
         })
     }
 

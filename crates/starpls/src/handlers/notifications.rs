@@ -46,6 +46,14 @@ pub(crate) fn did_save_text_document(
     params: lsp_types::DidSaveTextDocumentParams,
 ) -> anyhow::Result<()> {
     let path = convert::path_buf_from_url(&params.text_document.uri)?;
+    if !supports_watching(server)
+        || matches!(
+            path.file_name().and_then(|s| s.to_str()),
+            Some(".bazelignore" | "REPO.bazel")
+        )
+    {
+        server.rescan();
+    }
     if server
         .document_manager
         .read()
@@ -79,15 +87,20 @@ fn invalidate_modules(server: &mut Server) {
         .extend(server.document_manager.read().open_files());
 }
 
-pub(crate) fn initialized(server: &mut Server) -> anyhow::Result<()> {
+fn supports_watching(server: &Server) -> bool {
     let watches = server
         .config
         .caps
         .workspace
         .as_ref()
         .and_then(|w| w.did_change_watched_files.as_ref());
-    if watches.and_then(|w| w.dynamic_registration) == Some(true) {
-        let pattern = "**/{BUILD,BUILD.bazel,MODULE.bazel,*.MODULE.bazel,*.bzl}";
+    watches.and_then(|w| w.dynamic_registration) == Some(true)
+}
+
+pub(crate) fn initialized(server: &mut Server) -> anyhow::Result<()> {
+    if supports_watching(server) {
+        let pattern =
+            "**/{.bazelignore,REPO.bazel,BUILD,BUILD.bazel,MODULE.bazel,*.MODULE.bazel,*.bzl}";
         let options = serde_json::json!({"watchers":[{"globPattern":pattern}]});
         let registration = lsp_types::Registration {
             id: "starpls-bazel-files".into(),
@@ -109,6 +122,7 @@ pub(crate) fn watched_files(
 ) -> anyhow::Result<()> {
     use crate::document::DocumentSource;
     use crate::workspace;
+    let mut rescan = !server.workspace.ready;
     let mut modules = false;
     let mut stale = vec![];
     for change in params.changes {
@@ -116,11 +130,15 @@ pub(crate) fn watched_files(
         let Ok(relative) = path.strip_prefix(&server.workspace.root) else {
             continue;
         };
+        if matches!(relative.to_str(), Some(".bazelignore" | "REPO.bazel")) {
+            rescan = true;
+            continue;
+        }
         if server.workspace.root.as_os_str().is_empty()
-            || relative.ancestors().skip(1).any(|p| {
-                !p.as_os_str().is_empty()
-                    && server.workspace.root.join(p).join("MODULE.bazel").is_file()
-            })
+            || !server
+                .workspace
+                .exclusions
+                .allows(&server.workspace.root, &path)
         {
             continue;
         }
@@ -151,6 +169,9 @@ pub(crate) fn watched_files(
                 }
             }
         }
+    }
+    if rescan {
+        server.rescan();
     }
     if !stale.is_empty() {
         server.analysis.forget_files(stale);

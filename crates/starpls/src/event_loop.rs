@@ -50,7 +50,7 @@ pub(crate) enum RefreshAllWorkspaceTargetsProgress {
 
 #[derive(Debug)]
 pub(crate) enum Task {
-    Indexed(crate::workspace::Entries),
+    Indexed(std::sync::Weak<()>, crate::workspace::Entries),
     MappingReady,
     AnalysisRequested(Vec<FileId>),
     /// A new set of diagnostics has been processed and is ready for forwarding.
@@ -290,10 +290,35 @@ impl Server {
 
     fn handle_task(&mut self, task: Task) {
         match task {
-            Task::Indexed(entries) => {
+            Task::Indexed(token, mut entries) => {
+                if token.upgrade().is_none() {
+                    return;
+                }
                 let workspace = std::sync::Arc::make_mut(&mut self.workspace);
+                // Open buffers always win over the on-disk snapshot.
+                let docs = self.document_manager.read();
+                for id in docs.open_files() {
+                    let path = docs.lookup_by_file_id(id);
+                    if workspace.exclusions.allows(&workspace.root, &path)
+                        && let Some(doc) = docs.get(id)
+                        && let Some(summary) =
+                            crate::workspace::summarize(&workspace.root, &path, &doc.contents)
+                    {
+                        entries.insert(path, summary);
+                    }
+                }
+                drop(docs);
+                let deleted: Vec<_> = workspace
+                    .files
+                    .keys()
+                    .filter(|p| !entries.contains_key(*p))
+                    .cloned()
+                    .collect();
+                for path in deleted {
+                    workspace.remove(&path, &mut self.analysis);
+                }
                 for (path, entry) in entries {
-                    if !workspace.files.contains_key(&path) {
+                    if workspace.files.get(&path) != Some(&entry) {
                         workspace.update(path, entry, &mut self.analysis);
                     }
                 }

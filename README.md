@@ -41,7 +41,7 @@ then you'll get autocomplete suggestions for the attributes on `ctx`, like `ctx.
 
 - Label completion indexes literal target names from BUILD files and follows unsaved changes. Type `//pkg:` or `:` to see targets.
 - Complete an exported symbol from a workspace `.bzl` file to insert a `load()`, or apply the quick fix on an undefined name.
-- Rename a top-level Starlark export or a literal BUILD target across the workspace. Explicit import aliases keep their local spelling. Review edits to label-shaped strings, especially in macros.
+- Rename a top-level Starlark export or a literal BUILD target across the workspace. Explicit import aliases keep their local spelling. Target rename checks label attributes against the live Bazel rule schema and reports ambiguous macros.
 - Jump from `bazel_dep`, `use_extension` and `use_repo` to modules, extension definitions and generated repositories. Starpls resolves mappings and fetches missing repositories in the background. Saving a module file invalidates the mapping cache.
 - In `.bazelrc`, type `build:ci --jo` for command-specific completions or hover over a flag for documentation. Starpls reads `help flags-as-proto` from the selected Bazel executable and refreshes the catalog when the worktree's `.bazelversion` changes. Use Bazelisk to follow that pin.
 
@@ -147,6 +147,15 @@ bazel-bin/crates/starpls/starpls version
 bazel-bin/crates/starpls/starpls check MODULE.bazel
 ```
 
+Run `tools/test-workspace` after the optimized build to exercise cold repository
+fetches, alias changes, Bazel API completions and hover types, and flag help
+across two Bazel versions. This Linux CI check needs Python 3 and Bazelisk.
+It uses a temporary workspace. Clients without dynamic file watching trigger
+an index refresh on save. Use literal directory prefixes in `.bazelignore`
+and glob patterns in `ignore_directories(["**/generated"])` in `REPO.bazel`.
+
+Run `tools/check-builtins /path/to/bazel-source` to compare the handwritten
+keyword lists against the pinned source. This also runs during regeneration.
 Run `tools/update-builtins` to regenerate the bundled API and protobuf schemas
 from the pinned Bazel sources. When changing `.bazelversion`, update the source
 archive checksum in the script and review the generated changes.

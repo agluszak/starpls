@@ -673,13 +673,11 @@ $0
                 CompletionItem { label: "int", kind: Function, mode: None, filter_text: None, relevance: Builtin }
                 CompletionItem { label: "lambda", kind: Keyword, mode: None, filter_text: None, relevance: VariableOrKeyword }
                 CompletionItem { label: "len", kind: Function, mode: None, filter_text: None, relevance: Builtin }
-                CompletionItem { label: "licenses", kind: Function, mode: None, filter_text: None, relevance: Builtin }
                 CompletionItem { label: "list", kind: Function, mode: None, filter_text: None, relevance: Builtin }
                 CompletionItem { label: "load", kind: Keyword, mode: None, filter_text: None, relevance: VariableOrKeyword }
                 CompletionItem { label: "max", kind: Function, mode: None, filter_text: None, relevance: Builtin }
                 CompletionItem { label: "min", kind: Function, mode: None, filter_text: None, relevance: Builtin }
                 CompletionItem { label: "module_extension", kind: Function, mode: None, filter_text: None, relevance: Builtin }
-                CompletionItem { label: "package", kind: Function, mode: None, filter_text: None, relevance: Builtin }
                 CompletionItem { label: "pass", kind: Keyword, mode: None, filter_text: None, relevance: VariableOrKeyword }
                 CompletionItem { label: "print", kind: Function, mode: None, filter_text: None, relevance: Builtin }
                 CompletionItem { label: "provider", kind: Function, mode: None, filter_text: None, relevance: Builtin }

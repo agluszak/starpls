@@ -227,6 +227,7 @@ pub(crate) fn quick_fixes(
 #[derive(PartialEq, Eq)]
 enum Symbol {
     Target(String),
+    Ambiguous(String),
     Export(String, String),
 }
 
@@ -238,13 +239,45 @@ fn literal(s: ast::String) -> Option<(String, TextRange)> {
         .then(|| (value.into(), range))
 }
 
-fn symbols(root: &SyntaxNode, file: &str, build: bool) -> Vec<(Symbol, TextRange, bool)> {
+// Only edit strings whose enclosing rule declares a label parameter.
+// A macro may derive multiple target names from one name argument.
+fn target_symbol(
+    workspace: &crate::workspace::Workspace,
+    call: &ast::CallExpr,
+    attr: &str,
+    label: String,
+) -> Option<Symbol> {
+    let name = call.callee()?.syntax().text().to_string();
+    let name = name.strip_prefix("native.").unwrap_or(&name);
+    let Some(params) = workspace.rules.get(name) else {
+        return Some(Symbol::Ambiguous(label));
+    };
+    if attr == "name" {
+        return Some(Symbol::Target(label));
+    }
+    match params.get(attr).map(String::as_str) {
+        Some("Label" | "List of Labels") => Some(Symbol::Target(label)),
+        Some("Unknown" | "Dict of Labels") | None => Some(Symbol::Ambiguous(label)),
+        _ => None,
+    }
+}
+
+fn symbols(
+    workspace: &crate::workspace::Workspace,
+    root: &SyntaxNode,
+    file: &str,
+    build: bool,
+) -> Vec<(Symbol, TextRange, bool)> {
     let pkg = package(file);
     let mut out = vec![];
     for node in root.children() {
         if build {
-            if let Some((name, range)) = target(node.clone()).and_then(literal) {
-                out.push((Symbol::Target(format!("{pkg}:{name}")), range, false));
+            if let Some((name, range)) = target(node.clone()).and_then(literal)
+                && let Some(call) = ast::CallExpr::cast(node.clone())
+                && let Some(symbol) =
+                    target_symbol(workspace, &call, "name", format!("{pkg}:{name}"))
+            {
+                out.push((symbol, range, false));
             }
         } else if let Some(name) = binding(node.clone()) {
             out.push((
@@ -279,10 +312,28 @@ fn symbols(root: &SyntaxNode, file: &str, build: bool) -> Vec<(Symbol, TextRange
         if !(value.starts_with(':') || value.starts_with("//")) {
             continue;
         }
-        if let Some(label) = absolute(&value, pkg) {
+        let Some(arg) = lit
+            .syntax()
+            .ancestors()
+            .find_map(ast::KeywordArgument::cast)
+        else {
+            continue;
+        };
+        let Some(key) = arg.name().and_then(|n| n.name()) else {
+            continue;
+        };
+        if key.text() == "name" {
+            continue;
+        }
+        let Some(call) = arg.syntax().ancestors().find_map(ast::CallExpr::cast) else {
+            continue;
+        };
+        if let Some(label) = absolute(&value, pkg)
+            && let Some(symbol) = target_symbol(workspace, &call, key.text(), label)
+        {
             let start = value.find(':').map_or(value.len(), |i| i + 1);
             out.push((
-                Symbol::Target(label),
+                symbol,
                 TextRange::new(range.start() + TextSize::from(start as u32), range.end()),
                 false,
             ));
@@ -313,7 +364,7 @@ pub(crate) fn rename(
         .token_at_offset(pos)
         .find(|token| token.kind() == starpls_syntax::T![ident])
         .map(|t| t.text().to_owned());
-    let found = symbols(&root, &info.label, is_build(&path))
+    let found = symbols(workspace, &root, &info.label, is_build(&path))
         .into_iter()
         .find(|(symbol, range, direct)| {
             if range.contains_inclusive(pos) {
@@ -335,6 +386,9 @@ pub(crate) fn rename(
     };
     let new = params.new_name;
     let old = match &symbol {
+        Symbol::Ambiguous(label) => {
+            bail!("Cannot safely rename {label}: macro or unknown rule attribute")
+        }
         Symbol::Target(label) => {
             if new.is_empty()
                 || new
@@ -385,7 +439,15 @@ pub(crate) fn rename(
         let root = parse_module(&text, &mut |_| {}).syntax();
         let lines = LineIndex::new(&text);
         let mut ranges = HashSet::new();
-        for (candidate, range, direct) in symbols(&root, &info.label, is_build(path)) {
+        for (candidate, range, direct) in symbols(workspace, &root, &info.label, is_build(path)) {
+            if let (Symbol::Target(label), Symbol::Ambiguous(other)) = (&symbol, &candidate)
+                && label == other
+            {
+                bail!(
+                    "Ambiguous macro or attribute for {label} in {}",
+                    path.display()
+                );
+            }
             if candidate != symbol {
                 continue;
             }
@@ -454,11 +516,19 @@ mod tests {
         );
         let mut analysis = Analysis::new(Arc::new(loader), Default::default());
         let mut workspace = Workspace::new(root.clone());
+        Arc::make_mut(&mut workspace.rules).insert(
+            "filegroup".into(),
+            [
+                ("srcs".into(), "List of Labels".into()),
+                ("tags".into(), "List of strings".into()),
+            ]
+            .into(),
+        );
         for (file,text) in [
             ("defs.bzl","def answer():\n    return 42\n"),
             ("alias.bzl","load(\":defs.bzl\", a = \"answer\")\nx = a()\n"),
             ("import.bzl","load(\"//:defs.bzl\", \"answer\")\nx = answer()\ndef f(answer):\n    return answer\n"),
-            ("BUILD.bazel","filegroup(name=\"alpha\")\nfilegroup(name=\"beta\", srcs=[\":alpha\"])\n"),
+            ("BUILD.bazel","filegroup(name=\"alpha\")\nfilegroup(name=\"beta\", srcs=[\":alpha\"], tags=[\":alpha\"])\ncustom(name=\"macro\")\n"),
             ("sub/BUILD","filegroup(name=\"dep\", srcs=[\"//:alpha\"])\n"),
             ("missing.bzl","load(\":defs.bzl\", \"other\")\nx = answer()\n")
         ]{
@@ -494,6 +564,10 @@ mod tests {
         assert_eq!(edits[&uri("BUILD.bazel")].len(), 2);
         assert_eq!(edits[&uri("sub/BUILD")].len(), 1);
         assert!(changes("BUILD.bazel", 0, 17, "beta").is_err());
+        assert!(changes("BUILD.bazel", 2, 14, "renamed")
+            .unwrap_err()
+            .to_string()
+            .contains("macro"));
     }
 
     #[test]

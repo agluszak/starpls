@@ -85,10 +85,11 @@ pub(crate) struct BuiltinGlobals {
     #[returns(ref)]
     pub(crate) bzl_globals: APIGlobals,
     #[returns(ref)]
+    pub(crate) build_globals: APIGlobals,
+    #[returns(ref)]
     pub(crate) bzlmod_globals: APIGlobals,
     #[returns(ref)]
     pub(crate) repo_globals: APIGlobals,
-    #[returns(ref)]
     #[returns(ref)]
     pub(crate) cquery_globals: APIGlobals,
     #[returns(ref)]
@@ -677,10 +678,11 @@ pub(crate) fn builtin_globals_query(db: &dyn Db, defs: BuiltinDefs) -> BuiltinGl
         env::make_bzl_builtins()
             .global
             .iter()
-            .chain(env::make_build_builtins().global.iter())
             .chain(builtins.global.iter())
             .chain(rules.global.iter()),
     );
+    let build_globals =
+        APIGlobals::from_values(db, providers, env::make_build_builtins().global.iter());
     let bzlmod_globals = APIGlobals::from_values(
         db,
         providers,
@@ -696,6 +698,7 @@ pub(crate) fn builtin_globals_query(db: &dyn Db, defs: BuiltinDefs) -> BuiltinGl
     BuiltinGlobals::new(
         db,
         bzl_globals,
+        build_globals,
         bzlmod_globals,
         repo_globals,
         cquery_globals,

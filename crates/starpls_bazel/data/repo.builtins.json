@@ -76,6 +76,51 @@
             "is_mandatory": false,
             "is_star_arg": false,
             "is_star_star_arg": false
+          },
+          {
+            "name": "default_compatible_with",
+            "type": "List of Labels",
+            "doc": "Default environment compatibility constraints.",
+            "default_value": "None",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "default_restricted_to",
+            "type": "List of Labels",
+            "doc": "Default environment restrictions.",
+            "default_value": "None",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "default_hdrs_check",
+            "type": "string",
+            "doc": "Default header checking mode.",
+            "default_value": "None",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "transitive_visibility",
+            "type": "Label",
+            "doc": "Visibility for transitive dependencies.",
+            "default_value": "None",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "licenses",
+            "type": "List of strings",
+            "doc": "Default licenses for targets in the package.",
+            "default_value": "None",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
           }
         ],
         "return_type": "None"

@@ -44,7 +44,7 @@ crate.spec(
 )
 crate.spec(
     package = "base64",
-    version = "=0.22.1",
+    version = "=0.23.1",
 )
 crate.spec(
     package = "anstream",
@@ -86,6 +86,10 @@ crate.spec(
 crate.spec(
     package = "expect-test",
     version = "=1.5.1",
+)
+crate.spec(
+    package = "glob",
+    version = "=0.3.4",
 )
 crate.spec(
     package = "id-arena",

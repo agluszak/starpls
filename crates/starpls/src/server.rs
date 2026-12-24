@@ -42,6 +42,7 @@ use crate::task_pool::TaskPool;
 use crate::task_pool::TaskPoolHandle;
 
 pub(crate) struct Server {
+    pub(crate) scan_token: Arc<()>,
     pub(crate) workspace: Arc<crate::workspace::Workspace>,
     pub(crate) deferred_requests: Vec<lsp_server::Request>,
     pub(crate) flags: Arc<crate::bazelrc::Flags>,
@@ -121,6 +122,8 @@ impl Server {
             },
         );
 
+        let mut workspace = crate::workspace::Workspace::new(bazel_cx.info.workspace.clone());
+        workspace.set_rules(&bazel_cx.rules);
         analysis.set_builtin_defs(load_bazel_builtins(), bazel_cx.rules);
 
         // Check for a prelude file. We skip verifying that `//tools/build_tools` is actually a package (i.e.
@@ -144,11 +147,10 @@ impl Server {
 
         let analysis_debounce_interval = config.args.analysis_debounce_interval;
         let mut server = Server {
+            scan_token: Default::default(),
             deferred_requests: Vec::new(),
             flags: Default::default(),
-            workspace: Arc::new(crate::workspace::Workspace::new(
-                bazel_cx.info.workspace.clone(),
-            )),
+            workspace: Arc::new(workspace),
             config: Arc::new(config),
             connection,
             req_queue: Default::default(),
@@ -184,15 +186,27 @@ impl Server {
         }
 
         if !server.workspace.root.as_os_str().is_empty() {
-            let root = server.workspace.root.clone();
-            server
-                .task_pool_handle
-                .spawn(move || Task::Indexed(crate::workspace::scan(&root)));
+            server.rescan();
             server.refresh_all_workspace_targets();
         } else {
             Arc::make_mut(&mut server.workspace).ready = true;
         }
         Ok(server)
+    }
+
+    pub(crate) fn rescan(&mut self) {
+        if self.workspace.root.as_os_str().is_empty() {
+            return;
+        }
+        self.scan_token = Arc::new(());
+        let token = Arc::downgrade(&self.scan_token);
+        let root = self.workspace.root.clone();
+        let exclusions = Arc::new(crate::workspace::Exclusions::read(&root));
+        Arc::make_mut(&mut self.workspace).exclusions = exclusions.clone();
+        self.task_pool_handle.spawn(move || {
+            let entries = crate::workspace::scan(&root, &exclusions, || token.strong_count() == 0);
+            Task::Indexed(token, entries)
+        });
     }
 
     pub(crate) fn snapshot(&self) -> ServerSnapshot {
@@ -225,8 +239,13 @@ impl Server {
             if crate::bazelrc::is_rc(&path) {
                 continue;
             }
-            if let Some(summary) =
-                crate::workspace::summarize(&self.workspace.root, &path, &document.contents)
+            if crate::workspace::is_source(&path)
+                && self
+                    .workspace
+                    .exclusions
+                    .allows(&self.workspace.root, &path)
+                && let Some(summary) =
+                    crate::workspace::summarize(&self.workspace.root, &path, &document.contents)
             {
                 Arc::make_mut(&mut self.workspace).update(path, summary, &mut self.analysis);
             }

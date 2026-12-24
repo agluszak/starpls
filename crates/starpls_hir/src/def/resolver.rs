@@ -163,6 +163,9 @@ impl<'a> Resolver<'a> {
                 })
         };
 
+        if api_context == APIContext::Vendor {
+            return resolve_in_api_globals(globals.vendor_globals(self.db));
+        }
         if api_context == APIContext::Repo {
             return resolve_in_api_globals(globals.repo_globals(self.db));
         }
@@ -170,6 +173,7 @@ impl<'a> Resolver<'a> {
             return resolve_in_api_globals(globals.cquery_globals(self.db));
         }
         resolve_in_api_globals(globals.bzl_globals(self.db)).or_else(|| match api_context {
+            APIContext::Build => resolve_in_api_globals(globals.build_globals(self.db)),
             APIContext::Module => resolve_in_api_globals(globals.bzlmod_globals(self.db)),
             _ => None,
         })
@@ -237,6 +241,7 @@ impl<'a> Resolver<'a> {
         } else {
             add_builtins(builtin_globals.bzl_globals(self.db));
             match api_context {
+                APIContext::Build => add_builtins(builtin_globals.build_globals(self.db)),
                 APIContext::Module => add_builtins(builtin_globals.bzlmod_globals(self.db)),
                 _ => {}
             }

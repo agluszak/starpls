@@ -46,6 +46,9 @@ jobs:
         run: |
           bazel test -c opt //...
           bazel build -c opt //crates/starpls
+      - name: Exercise workspace navigation and version-specific completions
+        if: matrix.platform == 'linux-amd64'
+        run: tools/test-workspace
       - name: Verify and stage executable
         shell: bash
         env:

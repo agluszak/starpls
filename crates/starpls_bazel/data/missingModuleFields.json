@@ -141,6 +141,24 @@
             "is_star_star_arg": false
           },
           {
+            "name": "conly_flags",
+            "type": "List of strings",
+            "doc": "Extra compiler flags for C sources.",
+            "default_value": "[]",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "cxx_flags",
+            "type": "List of strings",
+            "doc": "Extra compiler flags for C++ sources.",
+            "default_value": "[]",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
             "name": "compilation_contexts",
             "type": "Unknown",
             "doc": "Headers from dependencies used for compilation.",
@@ -186,10 +204,10 @@
             "is_star_star_arg": false
           },
           {
-            "name": "grep_includes",
-            "type": "File; or None",
-            "doc": "",
-            "default_value": "None",
+            "name": "module_interfaces",
+            "type": "List of Files",
+            "doc": "Module interface sources for --experimental_cpp_modules.",
+            "default_value": "unbound",
             "is_mandatory": false,
             "is_star_arg": false,
             "is_star_star_arg": false

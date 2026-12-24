@@ -11,6 +11,7 @@ curl --fail --location --retry 3 "https://codeload.github.com/bazelbuild/bazel/t
 echo "$sha256  source.tar.gz" | sha256sum --check
 tar -xzf source.tar.gz
 cd "bazel-$version"
+"$root/tools/check-builtins" "$PWD"
 export USE_BAZEL_VERSION="$version"
 pkg=src/main/java/com/google/devtools/build/lib
 bazelisk --output_base="$dir/output" --batch build "//$pkg:builtin.pb"

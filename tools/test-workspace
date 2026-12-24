@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Exercise the built server against real Bazel versions in a fresh output base."""
+
+import itertools
+import json
+import os
+from pathlib import Path
+import signal
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+PIN = (ROOT / ".bazelversion").read_text().strip()
+SERVER = (
+    Path(sys.argv[1]).resolve()
+    if len(sys.argv) > 1
+    else ROOT / "bazel-bin/crates/starpls/starpls"
+)
+
+
+class Client:
+    def __init__(self, process, root):
+        self.p = process
+        self.root = root
+        self.ids = itertools.count(1)
+
+    def send(self, method, params, **extra):
+        data = json.dumps(
+            dict(jsonrpc="2.0", method=method, params=params, **extra)
+        ).encode()
+        self.p.stdin.write(f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+        self.p.stdin.flush()
+
+    def request(self, method, **params):
+        seq = next(self.ids)
+        self.send(method, params, id=seq)
+        while True:
+            headers = {}
+            while True:
+                line = self.p.stdout.readline()
+                assert line, "server exited"
+                if not line.strip():
+                    break
+                key, value = line.decode().split(":", 1)
+                headers[key.lower()] = value
+            msg = json.loads(self.p.stdout.read(int(headers["content-length"])))
+            if "method" in msg:
+                assert msg["method"] != "window/showMessage", msg
+                continue
+            assert msg["id"] == seq and "error" not in msg, msg
+            return msg["result"]
+
+    def open(self, name, text=None):
+        path = self.root / name
+        self.doc = {"uri": path.as_uri()}
+        self.send(
+            "textDocument/didOpen",
+            dict(
+                textDocument=dict(
+                    **self.doc,
+                    languageId="bazelrc" if name == ".bazelrc" else "starlark",
+                    text=path.read_text() if text is None else text,
+                    version=1,
+                )
+            ),
+        )
+
+    def at(self, method, line, col):
+        return self.request(
+            "textDocument/" + method,
+            textDocument=self.doc,
+            position=dict(line=line, character=col),
+        )
+
+    def jump(self, line, col, suffix):
+        result = self.at("definition", line, col)
+        assert any(location["uri"].endswith(suffix) for location in result), result
+
+
+def exercise(client):
+    root = client.root
+    client.request("initialize", rootUri=root.as_uri(), capabilities={})
+    client.send("initialized", {})
+    client.open("MODULE.bazel")
+    client.jump(3, 38, "/ext.bzl")
+    client.jump(1, 18, "local+/MODULE.bazel")
+    client.jump(4, 17, "generated/BUILD.bazel")
+    assert "flag_alias" in str(client.at("completion", 5, 0))
+    module = client.doc
+    client.open("main.bzl")
+    client.jump(2, 6, "local+/defs.bzl")
+    client.jump(2, 17, "generated/defs.bzl")
+    path = root / "MODULE.bazel"
+    saved = path.read_text()
+    for alias in ("changed", "dep"):
+        path.write_text(saved.replace('repo_name="dep"', f'repo_name="{alias}"'))
+        client.send("textDocument/didSave", dict(textDocument=module))
+        if alias == "changed":
+            assert not client.at("definition", 2, 6)
+        else:
+            client.jump(2, 6, "local+/defs.bzl")
+
+    client.open("BUILD.bazel")
+    assert "environment_group" in str(client.at("completion", 2, 0))
+    assert "srcs" in str(client.at("hover", 1, 3))
+    client.open("ext.bzl")
+    assert "facts_version" in str(client.at("hover", 9, 15))
+    client.open("test.bzl", 'x = Label("//:example")\ny = x\n')
+    assert "Label" in str(client.at("hover", 1, 4))
+    assert "environment_group" not in str(client.at("completion", 2, 0))
+    client.open(".bazelrc", "build:ci --jo\nbuild --jobs=5\n")
+    assert "--jobs=" in str(client.at("completion", 0, 13))
+    for version in (PIN, "9.3.3", PIN):
+        (root / ".bazelversion").write_text(version + "\n")
+        assert version in str(client.at("hover", 1, 10))
+
+    # A client without dynamic file watching still observes disk edits on save.
+    client.open("consumer.bzl", "x = added_sy\n")
+    for exists in (True, False):
+        path = root / "added.bzl"
+        if exists:
+            path.write_text("def added_symbol():\n    pass\n")
+        else:
+            path.unlink()
+        client.send("textDocument/didSave", dict(textDocument=client.doc))
+        deadline = time.monotonic() + 10
+        while ("added_symbol" in str(client.at("completion", 0, 12))) != exists:
+            assert time.monotonic() < deadline, "stale index"
+            time.sleep(0.05)
+    client.request("shutdown")
+    client.send("exit", {})
+
+
+def main(root):
+    (root / "local").mkdir()
+    (root / ".bazelversion").write_text(PIN + "\n")
+    (root / "MODULE.bazel").write_text(
+        'module(name="demo")\nbazel_dep(name="local", version="1.0", repo_name="dep")\nlocal_path_override(module_name="local", path="local")\next = use_extension("//:ext.bzl", "my_ext")\nuse_repo(ext, "generated")\n'
+    )
+    (root / "ext.bzl").write_text(
+        'def _repo(ctx):\n    ctx.file("BUILD.bazel", \'exports_files(["defs.bzl"])\')\n    ctx.file("defs.bzl", \'def result():\\n    return 17\\n\')\n\nrepo = repository_rule(implementation=_repo)\n\ndef _ext(ctx):\n    repo(name="generated")\n\nmy_ext = module_extension(implementation=_ext)\n'
+    )
+    (root / "main.bzl").write_text(
+        'load("@dep//:defs.bzl", "value")\nload("@generated//:defs.bzl", "result")\nx = value() + result()\n'
+    )
+    (root / "local/BUILD.bazel").write_text('exports_files(["defs.bzl"])\n')
+    (root / "local/MODULE.bazel").write_text('module(name="local",version="1.0")\n')
+    (root / "local/defs.bzl").write_text("def value():\n    return 17\n")
+    (root / "BUILD.bazel").write_text(
+        'exports_files(["ext.bzl"])\nfilegroup(name="example", srcs=["main.bzl"])\n'
+    )
+    env = os.environ.copy()
+    env.pop("USE_BAZEL_VERSION", None)
+
+    bazelisk = shutil.which("bazelisk") or "bazel"
+
+    def bazel(*args):
+        subprocess.run([bazelisk, *args], cwd=root, env=env, check=True)
+
+    try:
+        with subprocess.Popen(
+            [SERVER, "server", "--bazel_path", bazelisk],
+            cwd=root,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        ) as p:
+            try:
+                exercise(Client(p, root))
+                assert p.wait(timeout=10) == 0
+            finally:
+                if p.poll() is None:
+                    p.kill()
+        bazel("query", "//:example")
+    finally:
+        (root / ".bazelversion").write_text(PIN + "\n")
+        bazel("shutdown")
+
+
+if __name__ == "__main__":
+    signal.alarm(180)
+    with tempfile.TemporaryDirectory(prefix="starpls integration ") as tmp:
+        main(Path(tmp))
+    print("Workspace integration passed")

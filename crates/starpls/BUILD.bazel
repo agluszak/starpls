@@ -18,6 +18,7 @@ rust_binary(
         "@crates//clap",
         "@crates//crossbeam-channel",
         "@crates//env_logger",
+        "@crates//glob",
         "@crates//indexmap",
         "@crates//line-index",
         "@crates//log",

@@ -58,6 +58,105 @@
             "is_mandatory": false,
             "is_star_arg": false,
             "is_star_star_arg": false
+          },
+          {
+            "name": "default_compatible_with",
+            "type": "List of Labels",
+            "doc": "Default environment compatibility constraints.",
+            "default_value": "None",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "default_restricted_to",
+            "type": "List of Labels",
+            "doc": "Default environment restrictions.",
+            "default_value": "None",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "default_hdrs_check",
+            "type": "string",
+            "doc": "Default header checking mode.",
+            "default_value": "None",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "transitive_visibility",
+            "type": "Label",
+            "doc": "Visibility for transitive dependencies.",
+            "default_value": "None",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "licenses",
+            "type": "List of strings",
+            "doc": "Default licenses for targets in the package.",
+            "default_value": "None",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          }
+        ],
+        "return_type": "None"
+      }
+    },
+    {
+      "name": "licenses",
+      "doc": "`licenses()` specifies the default license type (or types) of the build rules in a `BUILD` file. The `licenses()` directive should appear close to the beginning of the `BUILD` file, before any build rules, as it sets the `BUILD`-file scope default for build rule license types.",
+      "callable": {
+        "params": [
+          {
+            "name": "license_strings",
+            "type": "List of strings",
+            "doc": "The argument, `license_strings`, is a list of license-type strings.\n\nValid license types include:\n\n- `restricted` - Requires mandatory source distribution.\n\n- `reciprocal` - Allows usage of software freely in unmodified form. Any modifications must be made freely available.\n\n- `notice` - Original or modified third-party software may be shipped without danger nor encumbering other sources. All of the licenses in this category do, however, have an \"original Copyright notice\" or \"advertising clause\", wherein any external distributions must include the notice or clause specified in the license.\n\n- `permissive` - Code that is under a license but does not require a notice.\n\n- `unencumbered` - Public domain, free for any use.\n\n```python\nlicenses([\"notice\"]) # MIT license exports_files([\"jquery-2.1.1.js\"])\n```\n",
+            "default_value": "",
+            "is_mandatory": true,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          }
+        ],
+        "return_type": "None"
+      }
+    },
+    {
+      "name": "environment_group",
+      "doc": "Groups related environments in the same package.",
+      "callable": {
+        "params": [
+          {
+            "name": "name",
+            "type": "string",
+            "doc": "Group name.",
+            "default_value": "",
+            "is_mandatory": true,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "environments",
+            "type": "List of Labels",
+            "doc": "Environments in this group.",
+            "default_value": "",
+            "is_mandatory": true,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "defaults",
+            "type": "List of Labels",
+            "doc": "Default environments.",
+            "default_value": "",
+            "is_mandatory": true,
+            "is_star_arg": false,
+            "is_star_star_arg": false
           }
         ],
         "return_type": "None"
