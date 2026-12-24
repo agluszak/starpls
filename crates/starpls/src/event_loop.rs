@@ -59,7 +59,7 @@ pub(crate) enum Task {
     /// A request to fetch an external repository.
     FetchExternalRepoRequest(FetchExternalRepoRequest),
     /// Events from refreshing targets for the current workspace.
-    WorkspaceTargets(Option<Vec<String>>),
+    WorkspaceTargets(Option<Vec<starpls_bazel::client::Target>>),
 }
 
 #[derive(Debug)]
@@ -264,6 +264,7 @@ impl Server {
             .on::<lsp_types::request::Rename>(crate::actions::rename)
             .on::<lsp_types::request::CodeActionRequest>(crate::actions::quick_fixes)
             .on::<lsp_types::request::Completion>(requests::completion)
+            .on::<lsp_types::request::ResolveCompletionItem>(requests::resolve_completion)
             .on::<lsp_types::request::WorkspaceSymbolRequest>(requests::workspace_symbols)
             .on::<lsp_types::request::DocumentSymbolRequest>(requests::document_symbols)
             .on::<lsp_types::request::GotoDefinition>(requests::goto_definition)
@@ -419,18 +420,15 @@ impl Server {
                 }
             }
             Task::WorkspaceTargets(targets) => {
-                use crate::server::TargetQuery;
-                let package = match std::mem::take(&mut self.target_query) {
-                    TargetQuery::Invalidated(scope) => return self.refresh_targets(scope),
-                    TargetQuery::Running(scope) => scope,
-                    TargetQuery::Idle => unreachable!(),
+                let Some(mut query) = self.target_query.take() else {
+                    return;
                 };
+                if query.retry(targets.is_none()) {
+                    return self.start_target_query(query);
+                }
+                let packages = query.scope();
                 if let Some(targets) = targets {
-                    if let Some(pkg) = &package {
-                        self.analysis.replace_package_targets(pkg, targets);
-                    } else {
-                        self.analysis.set_all_workspace_targets(targets);
-                    }
+                    self.analysis.replace_targets(packages, targets);
                     // The disk query can finish after an unsaved rename. Remove
                     // the disk version of each open BUILD before overlaying the editor.
                     let docs = self.document_manager.read();
@@ -438,7 +436,7 @@ impl Server {
                         let path = docs.lookup_by_file_id(id);
                         if crate::workspace::is_build(&path)
                             && let Some(file) = self.workspace.files.get(&path)
-                            && package.as_deref().is_none_or(|pkg| file.package() == pkg)
+                            && packages.is_none_or(|pkgs| pkgs.contains(file.package()))
                         {
                             let disk = std::fs::read_to_string(&path).ok().and_then(|text| {
                                 crate::workspace::summarize(&self.workspace.root, &path, &text)
@@ -449,7 +447,19 @@ impl Server {
                             self.analysis.update_targets(remove, &file.targets);
                         }
                     }
-                    if package.is_none() {
+                    if let Some(packages) = packages {
+                        for package in packages {
+                            let dir = self.workspace.root.join(package.trim_start_matches("//"));
+                            if let Some(file) = self
+                                .workspace
+                                .files
+                                .get(&dir.join("BUILD.bazel"))
+                                .or_else(|| self.workspace.files.get(&dir.join("BUILD")))
+                            {
+                                self.analysis.update_targets(&[], &file.targets);
+                            }
+                        }
+                    } else {
                         for file in self.workspace.files.values() {
                             self.analysis.update_targets(&[], &file.targets);
                         }

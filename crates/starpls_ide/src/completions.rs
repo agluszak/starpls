@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use rustc_hash::FxHashMap;
+use starpls_common::Db as _;
 use starpls_common::FileId;
 use starpls_common::LoadItemCandidateKind;
 use starpls_hir::Db;
@@ -70,6 +71,7 @@ pub enum CompletionMode {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CompletionItemKind {
+    Target(std::sync::Arc<starpls_bazel::client::Target>),
     Function,
     Field,
     Variable,
@@ -134,7 +136,7 @@ struct CompletionContext {
 }
 
 pub(crate) fn completions(
-    db: &dyn Db,
+    db: &crate::Database,
     pos: FilePosition,
     trigger_character: Option<String>,
 ) -> Option<Vec<CompletionItem>> {
@@ -334,15 +336,14 @@ pub(crate) fn completions(
             } else {
                 prefix.to_owned()
             };
-            let targets = db.get_all_workspace_targets();
-            for target in targets.range(prefix.clone()..) {
+            for (target, info) in db.targets.range(prefix.clone()..) {
                 let Some(remaining) = target.strip_prefix(&prefix) else {
                     break;
                 };
                 if has_target {
                     items.push(CompletionItem {
                         label: remaining.to_string(),
-                        kind: CompletionItemKind::Field,
+                        kind: CompletionItemKind::Target(info.clone()),
                         mode: None,
                         relevance: CompletionRelevance::VariableOrKeyword,
                         filter_text: None,
@@ -579,7 +580,6 @@ mod tests {
 
     use expect_test::expect;
     use expect_test::Expect;
-    use starpls_hir::Db;
 
     use crate::completions::CompletionRelevance;
     use crate::Analysis;
@@ -596,7 +596,8 @@ mod tests {
         expect: Expect,
     ) {
         let (mut analysis, fixture) = Analysis::from_single_file_fixture(fixture);
-        analysis.db.set_all_workspace_targets(
+        analysis.replace_targets(
+            None,
             [
                 "//:foo",
                 "//:bar",
@@ -606,7 +607,10 @@ mod tests {
                 "//foo/bar:baz",
             ]
             .into_iter()
-            .map(String::from)
+            .map(|label| starpls_bazel::client::Target {
+                label: label.to_owned(),
+                ..Default::default()
+            })
             .collect(),
         );
 
@@ -635,7 +639,11 @@ mod tests {
         let expected = completions
             .into_iter()
             .fold(String::new(), |mut acc, item| {
-                writeln!(acc, "{:?}", item).unwrap();
+                if let CompletionItemKind::Target(target) = &item.kind {
+                    writeln!(acc, "Target {} ({})", item.label, target.label).unwrap();
+                } else {
+                    writeln!(acc, "{:?}", item).unwrap();
+                }
                 acc
             });
 
@@ -810,8 +818,8 @@ label = "//fo$0"
 label = "//:$0"
 "#,
             expect![[r#"
-                CompletionItem { label: "bar", kind: Field, mode: None, filter_text: None, relevance: VariableOrKeyword }
-                CompletionItem { label: "foo", kind: Field, mode: None, filter_text: None, relevance: VariableOrKeyword }
+                Target bar (//:bar)
+                Target foo (//:foo)
             "#]],
         );
     }
@@ -823,8 +831,8 @@ label = "//:$0"
 label = "//:f$0"
 "#,
             expect![[r#"
-                CompletionItem { label: "bar", kind: Field, mode: None, filter_text: None, relevance: VariableOrKeyword }
-                CompletionItem { label: "foo", kind: Field, mode: None, filter_text: None, relevance: VariableOrKeyword }
+                Target bar (//:bar)
+                Target foo (//:foo)
             "#]],
         );
     }
@@ -836,7 +844,7 @@ label = "//:f$0"
 label = "//foo:$0"
 "#,
             expect![[r#"
-                CompletionItem { label: "foo", kind: Field, mode: None, filter_text: None, relevance: VariableOrKeyword }
+                Target foo (//foo:foo)
             "#]],
         );
     }
@@ -860,8 +868,8 @@ label = "//foo/$0"
 label = "//foo/bar:b$0"
 "#,
             expect![[r#"
-                CompletionItem { label: "bar", kind: Field, mode: None, filter_text: None, relevance: VariableOrKeyword }
-                CompletionItem { label: "baz", kind: Field, mode: None, filter_text: None, relevance: VariableOrKeyword }
+                Target bar (//foo/bar:bar)
+                Target baz (//foo/bar:baz)
             "#]],
         );
     }

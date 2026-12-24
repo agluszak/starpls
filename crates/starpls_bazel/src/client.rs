@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -53,6 +54,29 @@ impl BazelInfo {
     }
 }
 
+/// A rule discovered by Bazel or a literal declaration in an editor buffer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Target {
+    pub label: String,
+    pub kind: String,
+    pub location: String,
+    pub visibility: Option<String>,
+    pub deprecation: Option<String>,
+}
+
+impl Target {
+    fn parse(line: &str) -> anyhow::Result<Self> {
+        let (source, label) = line.split_once(" rule //").context("missing rule label")?;
+        let (location, kind) = source.rsplit_once(": ").context("missing rule location")?;
+        Ok(Self {
+            label: format!("//{label}"),
+            kind: kind.into(),
+            location: location.into(),
+            ..Self::default()
+        })
+    }
+}
+
 pub trait BazelClient: Send + Sync + 'static {
     fn flags(&self) -> anyhow::Result<(String, FlagCollection)>;
     fn build_language(&self) -> anyhow::Result<Vec<u8>>;
@@ -65,7 +89,10 @@ pub trait BazelClient: Send + Sync + 'static {
     fn clear_repo_mappings(&self);
     fn mapping_pending(&self, repo: &str) -> bool;
     fn repo_mapping_keys(&self, from_repo: &str) -> anyhow::Result<Vec<String>>;
-    fn query_workspace_targets(&self, package: Option<&str>) -> anyhow::Result<Vec<String>>;
+    fn query_workspace_targets(
+        &self,
+        packages: Option<&BTreeSet<String>>,
+    ) -> anyhow::Result<Vec<Target>>;
     fn fetch_repo(&self, repo: &str) -> anyhow::Result<()>;
 }
 
@@ -244,18 +271,31 @@ impl BazelClient for BazelCLI {
             .collect())
     }
 
-    fn query_workspace_targets(&self, package: Option<&str>) -> anyhow::Result<Vec<String>> {
-        let pattern = package.map_or_else(|| "//...".to_owned(), |pkg| format!("{pkg}:*"));
+    fn query_workspace_targets(
+        &self,
+        packages: Option<&BTreeSet<String>>,
+    ) -> anyhow::Result<Vec<Target>> {
+        let pattern = if let Some(packages) = packages {
+            let patterns = packages
+                .iter()
+                .map(|pkg| format!("'{pkg}:*'"))
+                .collect::<Vec<_>>();
+            format!("set({})", patterns.join(" "))
+        } else {
+            "//...".to_owned()
+        };
         let output = self.run_command([
             "query",
             "--noshow_progress",
             "--order_output=no",
-            &format!("kind('.* rule', '{pattern}')"),
+            "--output=location",
+            "--relative_locations",
+            &format!("kind('.* rule', {pattern})"),
         ])?;
-        Ok(str::from_utf8(&output)?
+        str::from_utf8(&output)?
             .lines()
-            .map(str::to_owned)
-            .collect())
+            .map(Target::parse)
+            .collect()
     }
 
     fn fetch_repo(&self, repo: &str) -> anyhow::Result<()> {

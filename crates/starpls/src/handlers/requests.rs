@@ -117,6 +117,20 @@ pub(crate) fn completion(
         params.text_document_position.position,
     )?);
 
+    let lazy_docs = snapshot
+        .config
+        .caps
+        .text_document
+        .as_ref()
+        .and_then(|caps| caps.completion.as_ref())
+        .and_then(|caps| caps.completion_item.as_ref())
+        .and_then(|caps| caps.resolve_support.as_ref())
+        .is_some_and(|support| {
+            support
+                .properties
+                .iter()
+                .any(|prop| prop == "documentation")
+        });
     let mut items = snapshot
         .analysis_snapshot
         .completions(
@@ -165,10 +179,23 @@ pub(crate) fn completion(
                 None => (None, None),
             };
 
+            let mut item_result = lsp_types::CompletionItem::default();
+            if let CompletionItemKind::Target(target) = &item.kind {
+                item_result.detail = Some(format!("{} · {}", target.kind, target.label));
+                if lazy_docs {
+                    item_result.data = Some(serde_json::json!({"target": target.label}));
+                } else {
+                    item_result.documentation = Some(target_documentation(target));
+                }
+                if target.deprecation.is_some() {
+                    item_result.tags = Some(vec![lsp_types::CompletionItemTag::DEPRECATED]);
+                }
+            }
             Some(lsp_types::CompletionItem {
                 label: item.label,
                 kind: Some(match item.kind {
                     CompletionItemKind::Function => lsp_types::CompletionItemKind::FUNCTION,
+                    CompletionItemKind::Target(_) => lsp_types::CompletionItemKind::REFERENCE,
                     CompletionItemKind::Field => lsp_types::CompletionItemKind::FIELD,
                     CompletionItemKind::Variable => lsp_types::CompletionItemKind::VARIABLE,
                     CompletionItemKind::Class => lsp_types::CompletionItemKind::CLASS,
@@ -182,12 +209,34 @@ pub(crate) fn completion(
                 insert_text,
                 text_edit,
                 filter_text: item.filter_text,
-                ..Default::default()
+                ..item_result
             })
         })
         .collect::<Vec<_>>();
     crate::actions::auto_imports(snapshot, &path, pos, &mut items)?;
     Ok(Some(items.into()))
+}
+
+fn target_documentation(target: &starpls_bazel::client::Target) -> lsp_types::Documentation {
+    lsp_types::Documentation::MarkupContent(lsp_types::MarkupContent {
+        kind: lsp_types::MarkupKind::Markdown,
+        value: starpls_ide::target_documentation(target),
+    })
+}
+
+pub(crate) fn resolve_completion(
+    snapshot: &ServerSnapshot,
+    mut item: lsp_types::CompletionItem,
+) -> anyhow::Result<lsp_types::CompletionItem> {
+    if let Some(label) = item
+        .data
+        .as_ref()
+        .and_then(|data| data.get("target")?.as_str())
+        && let Some(target) = snapshot.analysis_snapshot.target(label)
+    {
+        item.documentation = Some(target_documentation(target));
+    }
+    Ok(item)
 }
 
 pub(crate) fn hover(
@@ -209,7 +258,12 @@ pub(crate) fn hover(
                 kind: lsp_types::MarkupKind::Markdown,
                 value: hover.contents.value,
             }),
-            range: None,
+            range: hover.range.and_then(|range| {
+                convert::lsp_range_from_text_range(
+                    range,
+                    snapshot.analysis_snapshot.line_index(file_id).ok()??,
+                )
+            }),
         }))
 }
 

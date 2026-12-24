@@ -49,6 +49,7 @@ impl ServerCommand {
         // Advertise incremental text synchronization and the supported requests.
         let server_capabilities = serde_json::to_value(ServerCapabilities {
             completion_provider: Some(CompletionOptions {
+                resolve_provider: Some(true),
                 trigger_characters: Some(make_trigger_characters(COMPLETION_TRIGGER_CHARACTERS)),
                 ..Default::default()
             }),

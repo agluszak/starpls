@@ -641,15 +641,18 @@ impl FileLoader for DefaultFileLoader {
 
     fn resolve_build_file(&self, file_id: FileId) -> Option<String> {
         let path = self.interner.lookup_by_file_id(file_id);
-        let path = path.strip_prefix(&self.workspace).ok()?;
-        if matches!(
-            &*path.file_name()?.to_string_lossy(),
-            "BUILD" | "BUILD.bazel"
-        ) {
-            Some(path.parent()?.to_string_lossy().to_string())
+        let directory = if crate::workspace::is_build(&path) {
+            path.parent()?.to_owned()
         } else {
-            None
-        }
+            crate::workspace::package(&self.workspace, &path)?
+        };
+        Some(
+            directory
+                .strip_prefix(&self.workspace)
+                .ok()?
+                .to_str()?
+                .replace('\\', "/"),
+        )
     }
 }
 

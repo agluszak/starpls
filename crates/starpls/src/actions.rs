@@ -30,7 +30,6 @@ use crate::workspace::absolute;
 use crate::workspace::binding;
 use crate::workspace::is_build;
 use crate::workspace::module;
-use crate::workspace::target;
 
 fn source(snapshot: &ServerSnapshot, path: &Path) -> anyhow::Result<String> {
     let docs = snapshot.document_manager.read();
@@ -249,8 +248,8 @@ fn symbols(
     let mut out = vec![];
     for node in root.children() {
         if build {
-            if let Some((name, range)) = target(node.clone()).and_then(literal)
-                && let Some(call) = ast::CallExpr::cast(node.clone())
+            if let Some(call) = ast::CallExpr::cast(node.clone())
+                && let Some((name, range)) = starpls_ide::target_name(&call).and_then(literal)
                 && let Some(symbol) =
                     target_symbol(workspace, &call, "name", format!("{pkg}:{name}"))
             {
@@ -376,13 +375,17 @@ pub(crate) fn rename(
                 bail!("Invalid Bazel target name");
             }
             let new_label = format!("{}:{new}", package(label));
-            if !workspace.files.values().any(|f| f.targets.contains(label)) {
+            if !workspace
+                .files
+                .values()
+                .any(|f| f.targets.iter().any(|t| t.label == *label))
+            {
                 bail!("Cannot rename a generated or unknown target");
             }
             if workspace
                 .files
                 .values()
-                .any(|f| f.targets.contains(&new_label))
+                .any(|f| f.targets.iter().any(|t| t.label == new_label))
             {
                 bail!("Target already exists");
             }

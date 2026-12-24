@@ -86,8 +86,6 @@ pub trait Db: starpls_common::Db {
     fn get_builtin_defs(&self, dialect: &Dialect) -> BuiltinDefs;
     fn set_bazel_prelude_file(&mut self, file_id: FileId);
     fn get_bazel_prelude_file(&self) -> Option<FileId>;
-    fn set_all_workspace_targets(&mut self, targets: Vec<String>);
-    fn get_all_workspace_targets(&self) -> Arc<std::collections::BTreeSet<String>>;
 }
 
 /// Return the diagnostics accumulated by Salsa queries on the given file.

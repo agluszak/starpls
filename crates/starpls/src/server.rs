@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::mem;
 use std::panic;
@@ -39,12 +40,43 @@ use crate::event_loop::Task;
 use crate::task_pool::TaskPool;
 use crate::task_pool::TaskPoolHandle;
 
-#[derive(Default, PartialEq, Eq)]
-pub(crate) enum TargetQuery {
-    #[default]
-    Idle,
-    Running(Option<String>),
-    Invalidated(Option<String>),
+#[derive(Default)]
+pub(crate) struct TargetQuery {
+    full: bool,
+    packages: BTreeSet<String>,
+    invalidated: bool,
+}
+
+impl TargetQuery {
+    fn include(&mut self, packages: Option<BTreeSet<String>>) {
+        if let Some(packages) = packages {
+            self.packages.extend(packages);
+            // Bound the combined query after coalescing saves. Leave room
+            // for the query expression and per-pattern quoting on Linux.
+            if self.packages.iter().map(|pkg| pkg.len() + 5).sum::<usize>() >= 120_000 {
+                self.full = true;
+                self.packages.clear();
+            }
+        } else {
+            self.full = true;
+        }
+    }
+
+    pub fn retry(&mut self, failed: bool) -> bool {
+        if self.invalidated {
+            return true;
+        }
+        // A failed full query must not block known packages indefinitely.
+        if failed && self.full && !self.packages.is_empty() {
+            self.full = false;
+            return true;
+        }
+        false
+    }
+
+    pub fn scope(&self) -> Option<&BTreeSet<String>> {
+        (!self.full).then_some(&self.packages)
+    }
 }
 
 pub(crate) struct Server {
@@ -67,7 +99,7 @@ pub(crate) struct Server {
     pub(crate) force_analysis_for_files: FxHashSet<FileId>,
     pub(crate) fetched_repos: FxHashSet<String>,
     pub(crate) fetching_files: FxHashSet<FileId>,
-    pub(crate) target_query: TargetQuery,
+    pub(crate) target_query: Option<TargetQuery>,
 }
 
 pub(crate) struct ServerSnapshot {
@@ -171,7 +203,7 @@ impl Server {
             force_analysis_for_files: Default::default(),
             fetched_repos: Default::default(),
             fetching_files: Default::default(),
-            target_query: TargetQuery::Idle,
+            target_query: None,
         };
 
         if let Some(error) = bazel_init_error {
@@ -358,37 +390,34 @@ impl Server {
         });
     }
 
-    // A BUILD edit only changes the rules declared by that package. Keep
-    // broader queries for structural changes and shared Starlark definitions.
-    pub(crate) fn refresh_saved_targets(&mut self, path: &Path) {
-        let package = self
-            .workspace
-            .files
-            .get(path)
-            .filter(|_| crate::workspace::is_build(path))
-            .map(|entry| entry.package().to_owned())
-            .filter(|pkg| !pkg.contains('\'') && !pkg.ends_with("/..."));
-        self.refresh_targets(package);
-    }
-
-    pub(crate) fn refresh_targets(&mut self, package: Option<String>) {
+    pub(crate) fn refresh_targets(&mut self, packages: Option<BTreeSet<String>>) {
         if self.workspace.root.as_os_str().is_empty() {
             return;
         }
-        match &self.target_query {
-            TargetQuery::Idle => {}
-            TargetQuery::Running(active) | TargetQuery::Invalidated(active) => {
-                // A stale result is discarded, so its scope must be covered by the retry.
-                self.target_query =
-                    TargetQuery::Invalidated(if active == &package { package } else { None });
-                return;
-            }
+        if let Some(query) = &mut self.target_query {
+            // Discard the stale result, but retain each requested package even
+            // if a full scan is needed. A broken neighbor can block //....
+            query.include(packages);
+            query.invalidated = true;
+            return;
         }
+        let mut query = TargetQuery::default();
+        query.include(packages);
+        self.start_target_query(query);
+    }
+
+    pub(crate) fn start_target_query(&mut self, mut query: TargetQuery) {
+        query.invalidated = false;
+        let packages = query.scope().cloned();
+        debug!(
+            "refreshing Bazel targets, package count: {:?}",
+            packages.as_ref().map(BTreeSet::len)
+        );
+        self.target_query = Some(query);
         let client = self.bazel_client.clone();
-        self.target_query = TargetQuery::Running(package.clone());
         self.task_pool_handle.spawn(move || {
             let targets = client
-                .query_workspace_targets(package.as_deref())
+                .query_workspace_targets(packages.as_ref())
                 .map_err(|err| {
                     error!("failed to query workspace targets: {err}");
                 })

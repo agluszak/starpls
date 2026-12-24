@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::panic;
 use std::path::PathBuf;
@@ -6,6 +8,7 @@ use std::sync::Arc;
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use salsa::Setter;
+use starpls_bazel::client::Target;
 use starpls_bazel::APIContext;
 use starpls_bazel::Builtins;
 use starpls_common::Db;
@@ -33,9 +36,11 @@ pub use crate::completions::CompletionMode;
 pub use crate::completions::Edit;
 pub use crate::completions::InsertReplaceEdit;
 pub use crate::completions::TextEdit;
+pub use crate::document_symbols::target_name;
 pub use crate::document_symbols::DocumentSymbol;
 pub use crate::document_symbols::SymbolKind;
 pub use crate::document_symbols::SymbolTag;
+pub use crate::hover::target_documentation;
 pub use crate::hover::Hover;
 pub use crate::hover::Markup;
 pub use crate::signature_help::ParameterInfo;
@@ -65,7 +70,7 @@ pub(crate) struct Database {
     loader: Arc<dyn FileLoader>,
     gcx: Arc<GlobalContext>,
     prelude_file: Option<FileId>,
-    all_workspace_targets: Arc<std::collections::BTreeSet<String>>,
+    targets: Arc<BTreeMap<String, Arc<Target>>>,
 }
 
 impl Database {
@@ -224,14 +229,6 @@ impl starpls_hir::Db for Database {
         self.prelude_file
     }
 
-    fn set_all_workspace_targets(&mut self, targets: Vec<String>) {
-        self.all_workspace_targets = Arc::new(targets.into_iter().collect())
-    }
-
-    fn get_all_workspace_targets(&self) -> Arc<std::collections::BTreeSet<String>> {
-        Arc::clone(&self.all_workspace_targets)
-    }
-
     fn gcx(&self) -> &GlobalContext {
         &self.gcx
     }
@@ -295,7 +292,7 @@ impl Analysis {
                 storage: Default::default(),
                 loader,
                 prelude_file: None,
-                all_workspace_targets: Arc::default(),
+                targets: Arc::default(),
             },
         }
     }
@@ -329,12 +326,12 @@ impl Analysis {
         }
     }
 
-    pub fn update_targets(&mut self, remove: &[String], add: &[String]) {
-        let labels = Arc::make_mut(&mut self.db.all_workspace_targets);
-        for label in remove {
-            labels.remove(label);
+    pub fn update_targets(&mut self, remove: &[Arc<Target>], add: &[Arc<Target>]) {
+        let labels = Arc::make_mut(&mut self.db.targets);
+        for target in remove {
+            labels.remove(&target.label);
         }
-        labels.extend(add.iter().cloned());
+        labels.extend(add.iter().map(|t| (t.label.clone(), t.clone())));
     }
 
     /// Share the editor parse and UTF-16 line map with workspace indexing.
@@ -346,22 +343,25 @@ impl Analysis {
         ))
     }
 
-    pub fn replace_package_targets(&mut self, package: &str, targets: Vec<String>) {
-        let prefix = format!("{package}:");
-        let labels = Arc::make_mut(&mut self.db.all_workspace_targets);
-        let old: Vec<_> = labels
-            .range(prefix.clone()..)
-            .take_while(|label| label.starts_with(&prefix))
-            .cloned()
-            .collect();
-        for label in old {
-            labels.remove(&label);
+    pub fn replace_targets(&mut self, packages: Option<&BTreeSet<String>>, targets: Vec<Target>) {
+        let entries = targets.into_iter().map(|t| (t.label.clone(), Arc::new(t)));
+        let Some(packages) = packages else {
+            self.db.targets = Arc::new(entries.collect());
+            return;
+        };
+        let labels = Arc::make_mut(&mut self.db.targets);
+        for pkg in packages {
+            let prefix = format!("{pkg}:");
+            let old: Vec<_> = labels
+                .range(prefix.clone()..)
+                .take_while(|(label, _)| label.starts_with(&prefix))
+                .map(|(label, _)| label.clone())
+                .collect();
+            for label in old {
+                labels.remove(&label);
+            }
         }
-        labels.extend(targets);
-    }
-
-    pub fn set_all_workspace_targets(&mut self, targets: Vec<String>) {
-        self.db.set_all_workspace_targets(targets);
+        labels.extend(entries);
     }
 
     #[cfg(test)]
@@ -407,6 +407,10 @@ impl AnalysisSnapshot {
 
     pub fn goto_definition(&self, pos: FilePosition) -> Cancellable<Option<Vec<LocationLink>>> {
         self.query(|db| goto_definition::goto_definition(db, pos))
+    }
+
+    pub fn target(&self, label: &str) -> Option<&Target> {
+        self.db.targets.get(label).map(Arc::as_ref)
     }
 
     pub fn hover(&self, pos: FilePosition) -> Cancellable<Option<Hover>> {

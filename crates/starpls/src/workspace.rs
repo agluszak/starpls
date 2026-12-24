@@ -1,10 +1,14 @@
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use line_index::LineIndex;
 use lsp_types::SymbolKind;
+use starpls_bazel::client::Target;
 use starpls_bazel::label::RepoKind;
 use starpls_bazel::Label;
 use starpls_syntax::ast::AstNode;
@@ -37,6 +41,52 @@ impl Workspace {
             exports: Default::default(),
         }
     }
+    /// Scope the query by following the literal local loads already collected
+    /// for rename. If a changed file has no known callers, query the workspace.
+    pub fn affected_packages(&self, paths: &[PathBuf]) -> Option<BTreeSet<String>> {
+        if !self.ready {
+            return None;
+        }
+        let mut packages = BTreeSet::new();
+        let mut pending = Vec::new();
+        for path in paths {
+            let file = self.files.get(path)?;
+            if is_build(path) {
+                packages.insert(file.package().to_owned());
+            } else if path.extension().is_some_and(|ext| ext == "bzl") {
+                pending.push(file.label.as_str());
+            } else {
+                return None;
+            }
+        }
+        if !pending.is_empty() {
+            let mut loaders = HashMap::<&str, Vec<(&Path, &Summary)>>::new();
+            for (path, file) in &self.files {
+                for label in &file.loads {
+                    loaders.entry(label).or_default().push((path, file));
+                }
+            }
+            let mut seen = HashSet::new();
+            while let Some(label) = pending.pop() {
+                if !seen.insert(label) {
+                    continue;
+                }
+                for &(path, file) in loaders.get(label)? {
+                    if is_build(path) {
+                        packages.insert(file.package().to_owned());
+                    } else {
+                        pending.push(&file.label);
+                    }
+                }
+            }
+        }
+        (!packages.is_empty()
+            && packages
+                .iter()
+                .all(|pkg| !pkg.contains(['\'', '"', '\\']) && !pkg.ends_with("/...")))
+        .then_some(packages)
+    }
+
     pub fn set_rules(&mut self, rules: &starpls_bazel::Builtins) {
         self.rules = Arc::new(
             rules
@@ -98,7 +148,7 @@ impl Workspace {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Summary {
-    pub targets: Vec<String>,
+    pub targets: Vec<Arc<Target>>,
     pub symbols: Vec<Symbol>,
     pub loads: Vec<String>,
     pub label: String,
@@ -278,25 +328,6 @@ pub(crate) fn module(load: &ast::LoadStmt, package: &str) -> Option<String> {
     )
 }
 
-pub(crate) fn target(node: SyntaxNode) -> Option<ast::String> {
-    let call = ast::CallExpr::cast(node)?;
-    call.arguments()?.arguments().find_map(|arg| {
-        let ast::Argument::Keyword(arg) = arg else {
-            return None;
-        };
-        if arg.name()?.name()?.text() != "name" {
-            return None;
-        }
-        let ast::Expression::Literal(lit) = arg.expr()? else {
-            return None;
-        };
-        let ast::LiteralKind::String(s) = lit.kind() else {
-            return None;
-        };
-        Some(s)
-    })
-}
-
 pub(crate) fn binding(node: SyntaxNode) -> Option<SyntaxNode> {
     if let Some(def) = ast::DefStmt::cast(node.clone()) {
         return Some(def.name()?.syntax().clone());
@@ -345,10 +376,48 @@ pub(crate) fn summarize_parsed(
             continue;
         }
         let (name, kind, span) = if build {
-            let Some(token) = target(node) else { continue };
+            let Some(call) = ast::CallExpr::cast(node) else {
+                continue;
+            };
+            let Some(token) = starpls_ide::target_name(&call) else {
+                continue;
+            };
             let Some(name) = token.value() else { continue };
             let label = format!("//{pkg}:{name}");
-            info.targets.push(label.clone());
+            let line = lines.line_col(call.syntax().text_range().start()).line + 1;
+            let mut declaration = Target {
+                label: label.clone(),
+                kind: call.callee().map_or_else(
+                    || "target".into(),
+                    |callee| callee.syntax().text().to_string(),
+                ),
+                location: format!("{}:{line}", path.strip_prefix(root).ok()?.display()),
+                ..Target::default()
+            };
+            for arg in call.arguments()?.arguments() {
+                let ast::Argument::Keyword(arg) = arg else {
+                    continue;
+                };
+                let Some(key) = arg.name().and_then(|n| n.name()) else {
+                    continue;
+                };
+                match key.text() {
+                    "visibility" => {
+                        declaration.visibility =
+                            arg.expr().map(|expr| expr.syntax().text().to_string())
+                    }
+                    "deprecation" => {
+                        if let Some(ast::Expression::Literal(lit)) = arg.expr()
+                            && let ast::LiteralKind::String(value) = lit.kind()
+                        {
+                            declaration.deprecation =
+                                value.value().filter(|s| !s.is_empty()).map(String::from);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            info.targets.push(Arc::new(declaration));
             (label, SymbolKind::OBJECT, token.syntax().text_range())
         } else {
             let kind = if ast::DefStmt::can_cast(node.kind()) {
@@ -391,7 +460,10 @@ mod tests {
         let index = scan(&root, &exclusions, || false);
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(index.len(), 1);
-        assert_eq!(index[&root.join("src/BUILD")].targets, ["//src:example"]);
+        assert_eq!(
+            index[&root.join("src/BUILD")].targets[0].label,
+            "//src:example"
+        );
     }
 }
 

@@ -10,11 +10,13 @@ Keep semantic features in Starpls and expose them through standard LSP requests.
 - [x] Reuse Salsa's parse and line index for editor summaries. Share declarations and locations with workspace search.
 - [ ] Evaluate tracking the summaries themselves in Salsa and reusing semantic queries for closed files. Measure before adding persistent storage or an FST.
 - [x] Scope ordinary BUILD saves to one package and preserve other packages. The live test uses an invalid neighboring package and checks both generated label removal and retention.
-- [ ] Exercise simultaneous saves, package creation and deletion, unsaved edits during a query and failures in the edited package. Batch multi-package changes without a full refresh.
-- [ ] Scope .bzl refreshes using load relationships and Bazel's rbuildfiles where available. Fall back to a full query for uncertain or structural changes. Avoid duplicate scans on clients without watchers.
+- [ ] Exercise simultaneous saves, package creation and deletion, unsaved edits during a query and failures in the edited package. Check mixed save and watch events for unnecessary retries.
+- [x] Batch affected packages in one Bazel query using the transitive local loads collected for rename. The workspace test changes a macro used directly and via a re-export while another package fails to load. A failed full query retries the known packages.
+- [ ] Check the load scope against Bazel rbuildfiles for repository aliases, implicit loads and unsaved changes to loads. A file with no known callers falls back to a workspace query. Avoid duplicate scans on clients without watchers.
 - [x] Limit export rename to definitions and direct loaders. Tests cover unreadable unrelated files, alias preservation and shadowed names.
 - [ ] Narrow label rename and reference candidates by scope, then verify matches semantically. Preserve aliases and reject ambiguous edits.
-- [ ] Cancel obsolete work, bound background Bazel requests, keep the last successful metadata on failure and defer expensive completion documentation.
+- [x] Defer target documentation with completionItem/resolve when advertised by the client. Keep prior generated labels when a query fails.
+- [ ] Cancel obsolete work and bound background Bazel requests. Measure the cost of resolving flag documentation.
 
 Follow rust-analyzer's [search](https://github.com/rust-lang/rust-analyzer/blob/master/crates/ide-db/src/search.rs) and [symbol index](https://github.com/rust-lang/rust-analyzer/blob/master/crates/ide-db/src/symbol_index.rs) designs. Prefer [Bazel queries](https://bazel.build/query/language) over reconstructing the dependency graph.
 
@@ -22,8 +24,10 @@ Follow rust-analyzer's [search](https://github.com/rust-lang/rust-analyzer/blob/
 
 - [x] Search literal BUILD targets and top-level Starlark definitions with workspace/symbol. Check closed files, unsaved edits, exclusions and UTF-16 locations.
 - [ ] Add generated target locations, distinguish rules, macros, providers and extensions, and search named rc configurations.
-- [ ] Show rule kind, package, docs, visibility, definition and generating macro in label completion and hover. Rank local and attribute-compatible labels first. Include external repositories and select conditions.
-- [ ] Diagnose duplicate targets and deprecated rules, attributes, macros and functions. Check incomplete workspaces for false positives.
+- [x] Show target labels, call names, source locations, explicit visibility and literal deprecation messages in completion and hover. Query Bazel for the kind and location of generated targets.
+- [ ] Add rule docs, effective visibility and macro provenance. Rank local and attribute-compatible labels first. Include external repositories and select conditions.
+- [x] Diagnose repeated literal target names on resolved rules and symbolic macros. Check a helper with the same name argument and two real rules in the CLI integration test.
+- [ ] Diagnose deprecated rules, attributes, macros and functions. Check incomplete workspaces for false positives.
 
 ### 3. Quick fixes and refactoring
 
@@ -62,6 +66,8 @@ An optimized Linux amd64 run over 5,000 synthetic BUILD files with 50,000 litera
 | `missing` | 0 | 1.16 ms |
 
 These are single observations excluding LSP serialization and transport. Search walks the existing summaries, ranks exact and prefix matches before subsequences and caps the result size. Revisit this choice if real workspaces show slow searches.
+
+With rule metadata, three subsequent runs on the same fixture took 167–219 ms to scan (median 170 ms). Search took 0.21–3.64 ms. Other builds were active during these measurements. Profile metadata allocation and repeat under controlled load before attributing the difference to a specific change.
 
 Reproduce with `bazelisk test -c opt //crates/starpls:starpls_test --test_arg=--ignored --test_arg=benchmark_scan --test_arg=--nocapture --test_output=all`.
 

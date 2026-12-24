@@ -5,6 +5,7 @@ use starpls_hir::DisplayWithDb;
 use starpls_hir::Semantics;
 use starpls_hir::Type;
 use starpls_syntax::ast::AstNode;
+use starpls_syntax::ast::AstToken;
 use starpls_syntax::ast::{self};
 use starpls_syntax::SyntaxKind::*;
 use starpls_syntax::TextRange;
@@ -35,6 +36,20 @@ impl From<String> for Hover {
     }
 }
 
+pub fn target_documentation(target: &starpls_bazel::client::Target) -> String {
+    let mut text = format!(
+        "`{}` · `{}`\n\nDefined at `{}`",
+        target.label, target.kind, target.location
+    );
+    if let Some(value) = &target.visibility {
+        text.push_str(&format!("\n\nVisibility `{value}`"));
+    }
+    if let Some(message) = &target.deprecation {
+        text.push_str(&format!("\n\n**Deprecated** {message}"));
+    }
+    text
+}
+
 pub(crate) fn hover(db: &Database, FilePosition { file_id, pos }: FilePosition) -> Option<Hover> {
     let file = db.get_file(file_id)?;
     let sema = Semantics::new(db);
@@ -45,6 +60,30 @@ pub(crate) fn hover(db: &Database, FilePosition { file_id, pos }: FilePosition) 
         kind if kind.is_trivia_token() => 0,
         _ => 1,
     })?;
+
+    if token
+        .parent()
+        .is_some_and(|p| ast::LiteralExpr::can_cast(p.kind()))
+        && let Some(text) = ast::String::cast(token.clone()).and_then(|s| s.value())
+        && (text.starts_with("//") || text.starts_with(':'))
+        && let Ok(label) = starpls_bazel::Label::parse(&text)
+        && label.kind() == starpls_bazel::label::RepoKind::Current
+    {
+        let package = if label.is_relative() {
+            db.resolve_build_file(file_id)?
+        } else {
+            label.package().to_owned()
+        };
+        let key = format!("//{package}:{}", label.target());
+        if let Some(target) = db.targets.get(&key) {
+            return Some(Hover {
+                contents: Markup {
+                    value: target_documentation(target),
+                },
+                range: Some(token.text_range()),
+            });
+        }
+    }
 
     // Check for keyword hovers first.
     if token.kind().is_keyword() {

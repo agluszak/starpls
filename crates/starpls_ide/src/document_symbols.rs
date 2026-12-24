@@ -97,31 +97,30 @@ pub(crate) fn document_symbols(db: &Database, file_id: FileId) -> Option<Vec<Doc
     Some(symbols)
 }
 
+pub fn target_name(call: &ast::CallExpr) -> Option<ast::String> {
+    call.arguments()?.arguments().find_map(|arg| {
+        let ast::Argument::Keyword(arg) = arg else {
+            return None;
+        };
+        if arg.name()?.name()?.text() != "name" {
+            return None;
+        }
+        let ast::Expression::Literal(lit) = arg.expr()? else {
+            return None;
+        };
+        let ast::LiteralKind::String(s) = lit.kind() else {
+            return None;
+        };
+        Some(s)
+    })
+}
+
 fn add_target_symbols(db: &Database, file: File, acc: &mut Vec<DocumentSymbol>) {
     let root = parse(db, file).syntax(db);
     let targets = root.children().filter_map(|child| {
         let expr = ast::CallExpr::cast(child)?;
         let range = expr.syntax().text_range();
-        let name = expr
-            .arguments()
-            .into_iter()
-            .flat_map(|args| args.arguments())
-            .find_map(|arg| match arg {
-                ast::Argument::Keyword(arg) => {
-                    if arg.name()?.name()?.text() != "name" {
-                        return None;
-                    }
-                    let lit = match arg.expr()? {
-                        ast::Expression::Literal(lit) => lit,
-                        _ => return None,
-                    };
-                    match lit.kind() {
-                        ast::LiteralKind::String(s) => s.value(),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            })?;
+        let name = target_name(&expr)?.value()?;
         Some(DocumentSymbol {
             name: format!(":{}", name),
             detail: None,

@@ -134,6 +134,9 @@ demo = rule(implementation = _impl, attrs = {
     client.open("labels.bzl", 'x = "//sub:"\n')
     for target in ("generated_one", "generated_two"):
         if target == "generated_two":
+            # Scope must include transitive loads and exclude unrelated packages.
+            (root / "unrelated").mkdir()
+            (root / "unrelated/BUILD").write_text("invalid(\n")
             macro.write_text(macro.read_text().replace("generated_one", target))
             client.send(
                 "textDocument/didChange",
@@ -151,8 +154,17 @@ demo = rule(implementation = _impl, attrs = {
                 break
             assert time.monotonic() < deadline, (target, labels)
             time.sleep(0.1)
+        item = next(item for item in items if item["label"] == target)
+        assert "filegroup" in item["detail"], item
         if target == "generated_two":
             assert "generated_one" not in labels
+            client.open("second.bzl", 'x = "//second:"\ny = "//sub:generated_two"\n')
+            items = client.at("completion", 0, 14)
+            assert "generated_two" in {i["label"] for i in items}, items
+            assert "generated_one" not in {i["label"] for i in items}
+            hover = client.at("hover", 1, 16)
+            assert "filegroup" in str(hover) and "BUILD.bazel" in str(hover), hover
+            shutil.rmtree(root / "unrelated")
 
 
 def check_workspace_symbols(client):
@@ -214,7 +226,19 @@ def check_package_refresh(client):
 
 def exercise(client):
     root = client.root
-    client.request("initialize", rootUri=root.as_uri(), capabilities={})
+    client.request(
+        "initialize",
+        rootUri=root.as_uri(),
+        capabilities={
+            "textDocument": {
+                "completion": {
+                    "completionItem": {
+                        "resolveSupport": {"properties": ["documentation"]}
+                    }
+                }
+            }
+        },
+    )
     client.send("initialized", {})
     client.open("MODULE.bazel")
     client.jump(3, 38, "/ext.bzl")
@@ -265,6 +289,25 @@ def exercise(client):
     check_defaults(client)
     check_workspace_symbols(client)
     check_package_refresh(client)
+    client.open(
+        "new/BUILD.bazel",
+        'filegroup(name="editor", visibility=["//visibility:public"], deprecation="Use new_lib")\nx = ":editor"\ny = ":"\n',
+    )
+    hover = client.at("hover", 1, 8)
+    for expected in [
+        "filegroup",
+        "//new:editor",
+        "new/BUILD.bazel:1",
+        "//visibility:public",
+        "Use new_lib",
+    ]:
+        assert expected in str(hover), hover
+    target = next(
+        item for item in client.at("completion", 2, 6) if item["label"] == "editor"
+    )
+    assert target["tags"] == [1] and "documentation" not in target, target
+    resolved = client.request("completionItem/resolve", **target)
+    assert "Use new_lib" in resolved["documentation"]["value"], resolved
     client.request("shutdown")
     client.send("exit", {})
 
@@ -301,6 +344,13 @@ def main(root):
     (root / "sub/BUILD.bazel").write_text(
         'load("//:rules.bzl", "generate")\ngenerate()\n'
     )
+    (root / "forward.bzl").write_text(
+        'load(":rules.bzl", _generate = "generate")\ngenerate = _generate\n'
+    )
+    (root / "second").mkdir()
+    (root / "second/BUILD.bazel").write_text(
+        'load("//:forward.bzl", "generate")\ngenerate()\n'
+    )
     for a, b in (("a", "b"), ("b", "a")):
         (root / f"cycle_{a}.bzl").write_text(
             f'load(":cycle_{b}.bzl", _alias = "alias")\nalias = _alias\n'
@@ -328,6 +378,22 @@ def main(root):
                 if p.poll() is None:
                     p.kill()
         bazel("query", "//:example")
+        (root / "duplicates").mkdir()
+        (root / "duplicates/BUILD").write_text(
+            'load(":helper.bzl", "helper")\nhelper(name="x")\nfilegroup(name="x")\nfilegroup(name="x")\n'
+        )
+        (root / "duplicates/helper.bzl").write_text(
+            "def helper(name):\n    print(name)\n"
+        )
+        check = subprocess.run(
+            [SERVER, "check", "duplicates/BUILD"],
+            cwd=root,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        assert check.stdout.count("Duplicate target") == 1, check.stdout
     finally:
         (root / ".bazelversion").write_text(PIN + "\n")
         bazel("shutdown")

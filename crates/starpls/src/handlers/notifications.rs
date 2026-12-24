@@ -63,7 +63,7 @@ pub(crate) fn did_save_text_document(
         invalidate_modules(server);
     }
     if module || exclusions || crate::workspace::is_source(&path) {
-        server.refresh_saved_targets(&path);
+        server.refresh_targets(server.workspace.affected_packages(&[path]));
     }
     Ok(())
 }
@@ -182,10 +182,10 @@ pub(crate) fn watched_files(
     if modules {
         invalidate_modules(server);
     }
-    if modules || rescan || sources.len() > 1 {
+    if modules || rescan {
         server.refresh_targets(None);
-    } else if let Some(path) = sources.first() {
-        server.refresh_saved_targets(path);
+    } else if !sources.is_empty() {
+        server.refresh_targets(server.workspace.affected_packages(&sources));
     }
     Ok(())
 }
