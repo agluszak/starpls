@@ -251,13 +251,16 @@ impl Registry {
                         continue;
                     };
                     r.custom_registry |= url.trim_end_matches('/') != "https://bcr.bazel.build";
-                    let Some(reg) = url.strip_prefix("file://") else {
+                    let workspace = root
+                        .to_string_lossy()
+                        .replace(std::path::MAIN_SEPARATOR, "/");
+                    let Some(dir) = url::Url::parse(&url.replace("%workspace%", &workspace))
+                        .ok()
+                        .and_then(|url| url.to_file_path().ok())
+                    else {
                         continue;
                     };
-                    let dir = root
-                        .join(reg.replace("%workspace%", &root.to_string_lossy()))
-                        .join("modules");
-                    let data = fs::read_dir(dir).ok().map(|dirs| {
+                    let data = fs::read_dir(dir.join("modules")).ok().map(|dirs| {
                         Value::Object(
                             dirs.flatten()
                                 .filter_map(|d| {
@@ -606,13 +609,16 @@ mod tests {
     use super::*;
     #[test]
     fn graph_and_offline_registry() {
-        let root = std::env::temp_dir().join(format!("starpls-modules-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("starpls modules-{}", std::process::id()));
         let registry = root.join("registry");
         let dir = registry.join("modules/demo");
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             root.join(".bazelrc"),
-            format!("common --registry=file://{}\n", registry.display()),
+            format!(
+                "common --registry={}\n",
+                convert::uri_from_path(&registry).unwrap().as_str()
+            ),
         )
         .unwrap();
         fs::write(
