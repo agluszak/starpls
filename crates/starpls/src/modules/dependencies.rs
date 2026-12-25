@@ -246,7 +246,7 @@ struct Spec {
 }
 
 fn read_module(root: &Path, path: &Path) -> Option<String> {
-    if root.as_os_str().is_empty() || !path.canonicalize().ok()?.starts_with(root) {
+    if root.as_os_str().is_empty() || !super::is_inside(root, path) {
         return None;
     }
     let metadata = path.metadata().ok()?;

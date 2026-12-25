@@ -128,6 +128,14 @@ impl Module {
         lines.join("\n")
     }
 }
+/// Whether the path stays in the workspace after following symlinks. Resolve
+/// both: the root can be behind a symlink, and Windows adds a prefix.
+fn is_inside(root: &Path, path: &Path) -> bool {
+    match (root.canonicalize(), path.canonicalize()) {
+        (Ok(root), Ok(path)) => path.starts_with(root),
+        _ => false,
+    }
+}
 fn read(path: &Path) -> Option<Value> {
     if !path.is_file() || path.metadata().ok()?.len() > 32 * 1024 * 1024 {
         return None;
@@ -224,7 +232,7 @@ impl Registry {
         let mut visited = BTreeSet::new();
         while let Some(file) = files.pop() {
             if !file.is_file()
-                || !file.canonicalize().is_ok_and(|p| p.starts_with(root))
+                || !is_inside(root, &file)
                 || !visited.insert(file.clone())
                 || visited.len() > 64
             {
@@ -610,6 +618,13 @@ mod tests {
     #[test]
     fn graph_and_offline_registry() {
         let root = std::env::temp_dir().join(format!("starpls modules-{}", std::process::id()));
+        #[cfg(unix)]
+        let (target, root) = (root.clone(), root.with_extension("link"));
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(&target).unwrap();
+            std::os::unix::fs::symlink(&target, &root).unwrap();
+        }
         let registry = root.join("registry");
         let dir = registry.join("modules/demo");
         fs::create_dir_all(&dir).unwrap();
@@ -635,6 +650,11 @@ mod tests {
         for expected in ["Yanked: broken", "Resolved 1.10", "dep@2.0"] {
             assert!(description.contains(expected), "{description}")
         }
+        #[cfg(unix)]
+        let root = {
+            fs::remove_file(root).unwrap();
+            target
+        };
         fs::remove_dir_all(root).unwrap();
     }
 }
