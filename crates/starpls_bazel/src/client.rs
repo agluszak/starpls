@@ -4,6 +4,7 @@ use std::io::ErrorKind;
 use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
 use std::str;
@@ -253,6 +254,11 @@ impl BazelCLI {
             if let Some(root) = &self.workspace {
                 command.current_dir(root);
             }
+            // Ctrl-C must still reach Bazel when the batch checker runs it.
+            #[cfg(unix)]
+            if self.private_base.is_some() {
+                std::os::unix::process::CommandExt::process_group(&mut command, 0);
+            }
             command
                 .args(args)
                 .stdin(Stdio::null())
@@ -304,7 +310,7 @@ impl BazelCLI {
             if self.closing.load(Ordering::SeqCst)
                 || token.as_ref().is_some_and(|t| t.strong_count() == 0)
             {
-                let _ = child.kill();
+                kill_tree(&mut child);
                 let _ = child.wait();
                 bail!("Bazel {} cancelled", args[0]);
             }
@@ -660,6 +666,25 @@ impl BazelClient for BazelCLI {
         self.run_command(["fetch", "--repo", &format!("@@{repo}")])?;
         Ok(())
     }
+}
+
+/// Bazelisk can run Bazel as a child. Killing only the launcher would leave the
+/// client waiting for the lock.
+fn kill_tree(child: &mut Child) {
+    #[cfg(unix)]
+    // SAFETY: The child hasn't been waited for, so its ID is still in use. It
+    // leads its own group, unless it belongs to the batch checker. In that case
+    // no such group exists, and the call fails.
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &child.id().to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
 }
 
 /// Fetched modules, such as `rules_rust+` or `rules_rust+0.70.0`. Extensions

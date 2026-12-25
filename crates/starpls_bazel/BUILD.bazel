@@ -34,6 +34,7 @@ rust_library(
     deps = [
         "@crates//anyhow",
         "@crates//base64",
+        "@crates//libc",
         "@crates//parking_lot",
         "@crates//prost",
         "@crates//serde",

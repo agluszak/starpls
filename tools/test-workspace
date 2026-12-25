@@ -30,7 +30,7 @@ def isolate(bazel):
     cache = os.environ.get("XDG_CACHE_HOME")
     restore = f"export XDG_CACHE_HOME={shlex.quote(cache)}" if cache else "unset XDG_CACHE_HOME"
     wrapper = Path(directory.name) / "bazel"
-    wrapper.write_text(f'#!/bin/sh\n{restore}\nexec {shlex.quote(bazel)} "$@"\n')
+    wrapper.write_text(f'#!/bin/sh\n{restore}\n{shlex.quote(bazel)} "$@"\n')
     wrapper.chmod(0o755)
     os.environ["XDG_CACHE_HOME"] = str(Path(directory.name) / "cache")
     return str(wrapper)
