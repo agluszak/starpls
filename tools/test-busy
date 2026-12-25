@@ -158,8 +158,10 @@ with tempfile.TemporaryDirectory(prefix="starpls-busy-") as directory:
         quit(c)
 
         # Next start. The last session's mappings lead into dependencies.
-        (root / "BUILD.bazel").write_text((root / "BUILD.bazel").read_text() + "\n")
-        subprocess.run([wrapper, "clean"], cwd=root, check=True)
+        # Edit the rule to run it again. With a shared output base, `bazel
+        # clean` would delete the outputs of other workspaces.
+        path = root / "BUILD.bazel"
+        path.write_text(path.read_text().replace("touch $@", "echo > $@"))
         process = build()
         start = time.monotonic()
         c = lsp(root, wrapper)
