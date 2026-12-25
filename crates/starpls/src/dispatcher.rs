@@ -2,7 +2,9 @@ use std::panic;
 
 use starpls_ide::Cancelled;
 
+use crate::event_loop::request_path;
 use crate::event_loop::Task;
+use crate::navigation::is_rust;
 use crate::server::Server;
 use crate::server::ServerSnapshot;
 
@@ -46,6 +48,17 @@ impl<'a> RequestDispatcher<'a> {
             let response = match res {
                 Ok(res) => match res {
                     Ok(res) => {
+                        // An alias can cross a second, still-cold repository mapping.
+                        // Retry only the request that needs it when the worker finishes.
+                        // Editors join hovers from all servers, so a Rust hover must not
+                        // hold back rust-analyzer. Answer with what is already known.
+                        let rust_hover = req.method == "textDocument/hover"
+                            && request_path(&req).is_some_and(|p| is_rust(&p));
+                        if let Some(repo) = snapshot.pending_mapping.into_inner()
+                            && !rust_hover
+                        {
+                            return Task::WaitForMapping(req, repo);
+                        }
                         let response = lsp_server::Response::new_ok(req.id.clone(), res);
                         if matches!(
                             req.method.as_str(),

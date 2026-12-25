@@ -251,6 +251,16 @@ pub(crate) fn hover(
     params: lsp_types::HoverParams,
 ) -> anyhow::Result<Option<lsp_types::Hover>> {
     let path = path_buf_from_url(&params.text_document_position_params.text_document.uri)?;
+    if let Some(hover) = crate::navigation::hover(
+        snapshot,
+        &path,
+        params.text_document_position_params.position,
+    ) {
+        return Ok(Some(hover));
+    }
+    if crate::navigation::is_rust(&path) {
+        return Ok(None);
+    }
     if let Some(hover) = crate::modules::suggestions(
         snapshot,
         &path,

@@ -22,13 +22,25 @@ use crate::server::ServerSnapshot;
 use crate::utils;
 use crate::workspace;
 
-#[derive(Debug, Default)]
+mod checks;
+mod dependencies;
+mod remote;
+
+pub(crate) use checks::Checks;
+pub(crate) use dependencies::crate_spec;
+pub(crate) use dependencies::upgrade;
+pub(crate) use dependencies::Dependencies;
+pub(crate) use remote::Lookup;
+
+#[derive(Debug, Default, Clone)]
 pub struct Registry {
     pub(crate) graph_loaded: bool,
     modules: BTreeMap<String, Module>,
+    crates: BTreeMap<String, String>,
+    custom_registry: bool,
     extensions: BTreeMap<String, BTreeSet<String>>,
 }
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Module {
     versions: BTreeSet<String>,
     docs: String,
@@ -76,11 +88,17 @@ fn compare(a: &str, b: &str) -> std::cmp::Ordering {
         _ => bp.cmp(&ap),
     })
 }
+fn stable(version: &str) -> bool {
+    !version
+        .split_once('+')
+        .map_or(version, |(v, _)| v)
+        .contains('-')
+}
 impl Module {
     fn latest(&self) -> Option<&String> {
         self.versions
             .iter()
-            .filter(|v| !self.yanked.contains_key(*v) && !v.contains('-'))
+            .filter(|v| !self.yanked.contains_key(*v) && stable(v))
             .max_by(|a, b| compare(a, b))
     }
     fn describe(&self, version: &str) -> String {
@@ -116,37 +134,44 @@ fn read(path: &Path) -> Option<Value> {
     }
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
-fn cache(root: &Path, key: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn cache(root: &Path, key: &str) -> Option<std::path::PathBuf> {
     let mut h = DefaultHasher::new();
     root.hash(&mut h);
     key.hash(&mut h);
+    Some(cache_dir()?.join(format!("{:x}.json", h.finish())))
+}
+pub(crate) fn cache_dir() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
         .map(std::path::PathBuf::from)
         .or_else(|| Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join(".cache")))?;
     let dir = base.join("starpls");
     fs::create_dir_all(&dir).ok()?;
-    Some(dir.join(format!("{:x}.json", h.finish())))
+    Some(dir)
 }
-fn cached(root: &Path, key: &str, value: Option<Value>) -> Option<Value> {
+pub(crate) fn cached(root: &Path, key: &str, value: Option<Value>) -> Option<Value> {
     let Some(path) = cache(root, key) else {
         return value;
     };
     if let Some(data) = value {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let temp = path.with_extension(format!(
-            "{}.{}.tmp",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        if let Ok(bytes) = serde_json::to_vec(&data)
-            && fs::write(&temp, bytes).is_ok()
-        {
-            let _ = fs::rename(temp, path);
-        }
+        let _ = write_cache(&path, data.to_string().as_bytes());
         Some(data)
     } else {
         read(&path)
     }
+}
+pub(crate) fn write_cache(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temp = path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let result = fs::write(&temp, data).and_then(|_| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
 }
 impl Registry {
     pub fn load(root: &Path) -> Self {
@@ -225,6 +250,7 @@ impl Registry {
                     else {
                         continue;
                     };
+                    r.custom_registry |= url.trim_end_matches('/') != "https://bcr.bazel.build";
                     let Some(reg) = url.strip_prefix("file://") else {
                         continue;
                     };
@@ -275,75 +301,6 @@ impl Registry {
         }
     }
 
-    // Only contact an explicitly trusted registry. A checked-in rc file cannot
-    // redirect the editor to another host or send it private dependency names.
-    pub fn remote(&mut self, root: &Path, base: &str, token: &std::sync::Weak<()>) {
-        let Ok(url) = url::Url::parse(base) else {
-            return;
-        };
-        if url.scheme() != "https"
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
-            return;
-        }
-        let Ok(text) = fs::read_to_string(root.join("MODULE.bazel")) else {
-            return;
-        };
-        let module = parse_module(&text, &mut |_| {}).syntax();
-        let start = std::time::Instant::now();
-        for call in module.children().filter_map(ast::CallExpr::cast) {
-            if token.strong_count() == 0 {
-                return;
-            }
-            if !call
-                .callee()
-                .is_some_and(|c| c.syntax().text() == "bazel_dep")
-            {
-                continue;
-            }
-            let Some(name) = kw(&call, "name").filter(|n| valid(n)) else {
-                continue;
-            };
-            let key = format!(
-                "{}/modules/{name}/metadata.json",
-                base.trim_end_matches('/')
-            );
-            let fresh = cache(root, &key)
-                .and_then(|path| path.metadata().ok()?.modified().ok()?.elapsed().ok())
-                .is_some_and(|age| age.as_secs() < 3600);
-            let data = if fresh || start.elapsed().as_secs() >= 10 {
-                None
-            } else {
-                std::process::Command::new("curl")
-                    .args([
-                        "-q",
-                        "--fail",
-                        "--silent",
-                        "--proto",
-                        "=https",
-                        "--max-time",
-                        "3",
-                        "--max-filesize",
-                        "1048576",
-                        "--",
-                        &key,
-                    ])
-                    .stdin(std::process::Stdio::null())
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).ok())
-                    .filter(|v| v["versions"].is_array())
-            };
-            if let Some(meta) = cached(root, &key, data) {
-                self.metadata(&name, &meta)
-            }
-        }
-    }
-
     pub fn graph(&mut self, node: &Value) {
         let name = node["name"].as_str().unwrap_or_default();
         let children = node["dependencies"].as_array().into_iter().flatten().chain(
@@ -388,7 +345,7 @@ pub fn is_module(p: &Path) -> bool {
         .and_then(|s| s.to_str())
         .is_some_and(|s| s == "MODULE.bazel" || s.ends_with(".MODULE.bazel"))
 }
-fn string(e: ast::Expression) -> Option<String> {
+pub(crate) fn string(e: ast::Expression) -> Option<String> {
     let ast::Expression::Literal(l) = e else {
         return None;
     };
@@ -397,7 +354,7 @@ fn string(e: ast::Expression) -> Option<String> {
     };
     Some(s.value()?.into())
 }
-fn kw(c: &ast::CallExpr, key: &str) -> Option<String> {
+pub(crate) fn kw(c: &ast::CallExpr, key: &str) -> Option<String> {
     string(starpls_ide::keyword(c, key)?)
 }
 fn same_extension(canonical: &str, label: &str) -> bool {
@@ -414,7 +371,6 @@ fn same_extension(canonical: &str, label: &str) -> bool {
 pub struct Suggestions {
     pub items: Vec<CompletionItem>,
     pub hover: Option<Hover>,
-    pub upgrade: Option<(String, TextEdit)>,
 }
 pub fn suggestions(
     s: &ServerSnapshot,
@@ -448,7 +404,6 @@ pub fn suggestions(
     let mut result = Suggestions {
         items: vec![],
         hover: None,
-        upgrade: None,
     };
     let mut offered = BTreeSet::new();
     let mut add = |name: &str, details: String, yanked: bool| {
@@ -490,15 +445,6 @@ pub fn suggestions(
                     versions.sort_by(|a, b| compare(b, a));
                     for version in versions {
                         add(version, m.describe(version), m.yanked.contains_key(version))
-                    }
-                    if key.text() == "version"
-                        && let Some(latest) = m.latest()
-                        && compare(latest, &v).is_gt()
-                    {
-                        result.upgrade = Some((
-                            format!("Upgrade {name} to {latest}"),
-                            TextEdit::new(range, latest.clone()),
-                        ));
                     }
                 }
                 _ => return None,
@@ -623,7 +569,7 @@ pub fn dependency(s: &ServerSnapshot, label: &str) -> Option<CodeActionOrCommand
                     .iter()
                     .any(|key| kw(&call, key).as_deref() == Some(repo)) =>
             {
-                return None
+                return None;
             }
             "use_repo" | "include" => return None,
             _ => {}

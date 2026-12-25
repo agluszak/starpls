@@ -148,6 +148,10 @@ crate.spec(
     version = "=0.17.0",
 )
 crate.spec(
+    package = "rustc_lexer",
+    version = "=0.1.0",
+)
+crate.spec(
     package = "rustc-hash",
     version = "=2.1.5",
 )

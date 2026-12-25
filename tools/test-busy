@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Start the server while a build holds Bazel's lock."""
+
+import os
+import runpy
+import signal
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+api = runpy.run_path(str(Path(__file__).with_name("test-workspace")))
+
+FILES = {
+    # Starpls must not restart the workspace's server by dropping this.
+    ".bazelrc": "startup --digest_function=blake3\n",
+    "MODULE.bazel": """bazel_dep(name = "dep")
+local_path_override(module_name = "dep", path = "dep")
+""",
+    "BUILD.bazel": """load("@dep//:defs.bzl", "macro")
+
+genrule(
+    name = "slow",
+    outs = ["slow.txt"],
+    cmd = "touch HELD; while [ -e HOLD ]; do sleep 0.05; done; touch $@",
+    tags = ["local", "no-cache"],
+)
+
+macro(name = "made")
+
+filegroup(name = "user", srcs = [":slow"])
+""",
+    "lib.rs": "// @\nuse std::fmt;\n",
+    "dep/MODULE.bazel": 'module(name = "dep")\nbazel_dep(name = "other")\n',
+    "dep/BUILD.bazel": "",
+    "dep/defs.bzl": """load("@other//:lib.bzl", "x")
+
+def macro(name):
+    native.filegroup(name = name + x)
+""",
+    "other/MODULE.bazel": 'module(name = "other")\n',
+    "other/BUILD.bazel": "",
+    "other/lib.bzl": 'x = ""\n',
+}
+FILES["MODULE.bazel"] += """bazel_dep(name = "other")
+local_path_override(module_name = "other", path = "other")
+"""
+
+
+def lsp(root, wrapper):
+    p = subprocess.Popen(
+        [api["SERVER"], "server", "--bazel_path", wrapper],
+        cwd=root,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    c = api["Client"](p, root)
+    c.request("initialize", rootUri=root.as_uri(), capabilities={})
+    c.send("initialized", {})
+    return c
+
+
+def quit(c):
+    c.request("shutdown")
+    c.send("exit", {})
+    assert c.p.wait(timeout=5) == 0
+
+
+def names(result):
+    return [location["uri"].rsplit("/", 2)[-2:] for location in result or []]
+
+
+def macro_targets(c):
+    found = c.request("workspace/symbol", query="made")
+    return [s["name"] for s in found or []]
+
+
+def diagnostics(c):
+    # Any request flushes the notifications that the server has sent so far.
+    c.request("textDocument/documentLink", textDocument=c.doc)
+    return c.diagnostics.get(c.doc["uri"])
+
+
+def wait(condition, seconds=15):
+    deadline = time.monotonic() + seconds
+    while not (result := condition()):
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.05)
+    return result
+
+
+def stuck(*_):
+    raise TimeoutError("a request waited for the build")
+
+
+# The client blocks on each response.
+signal.signal(signal.SIGALRM, stuck)
+signal.alarm(80)
+with tempfile.TemporaryDirectory(prefix="starpls-busy-") as directory:
+    root = Path(directory).resolve() / "ws"
+    hold, held = Path(directory).resolve() / "hold", Path(directory).resolve() / "held"
+    for name, text in FILES.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        text = text.replace("HOLD", str(hold)).replace("HELD", str(held))
+        (root / name).write_text(text)
+    wrapper = api["isolate"](shutil.which("bazelisk") or shutil.which("bazel"))
+    os.environ["USE_BAZEL_VERSION"] = api["PIN"]
+    base = Path(
+        subprocess.check_output([wrapper, "info", "output_base"], cwd=root, text=True).strip()
+    )
+
+    def server():
+        return (base / "server/server.pid.txt").read_text()
+
+    def clients():
+        found = subprocess.run(["pgrep", "-f", "mod dump_repo_mapping|bazel info output_base"],
+                               capture_output=True, text=True).stdout.split()
+        cwd = lambda pid: os.path.realpath(f"/proc/{pid}/cwd")
+        return [pid for pid in found if cwd(pid) == str(root)]
+
+    def build():
+        held.unlink(missing_ok=True)
+        hold.touch()
+        process = subprocess.Popen([wrapper, "build", "//:slow"], cwd=root)
+        wait(held.exists, 60)
+        return process
+
+    try:
+        subprocess.run([wrapper, "fetch", "@dep//:all", "@other//:all"], cwd=root, check=True)
+        pid = server()
+
+        # First start ever. Everything local works.
+        process = build()
+        start = time.monotonic()
+        c = lsp(root, wrapper)
+        c.open("lib.rs")
+        assert c.at("hover", 1, 5) is None
+        assert time.monotonic() - start < 2
+        c.open("BUILD.bazel")
+        assert names(c.at("definition", 11, 35)) == [["ws", "BUILD.bazel"]]
+        assert "outs" in c.at("hover", 2, 3)["contents"]["value"]
+        # Don't jump minutes later, when the build ends.
+        assert names(c.at("definition", 0, 10)) == []
+        assert time.monotonic() - start < 8
+        time.sleep(1)
+        assert not diagnostics(c), c.diagnostics
+        c.open(".bazelrc")
+        assert "digest" in str(c.at("hover", 0, 14))
+
+        # Afterwards Bazel's answers arrive without an edit.
+        assert process.poll() is None
+        hold.unlink()
+        assert process.wait(timeout=30) == 0
+        c.open("BUILD.bazel")
+        wait(lambda: names(c.at("definition", 0, 10)) == [["dep+", "defs.bzl"]])
+        wait(lambda: macro_targets(c))
+        quit(c)
+
+        # Next start. The last session's mappings lead into dependencies.
+        (root / "BUILD.bazel").write_text((root / "BUILD.bazel").read_text() + "\n")
+        subprocess.run([wrapper, "clean"], cwd=root, check=True)
+        process = build()
+        start = time.monotonic()
+        c = lsp(root, wrapper)
+        c.open("BUILD.bazel")
+        assert names(c.at("definition", 0, 10)) == [["dep+", "defs.bzl"]]
+        c.doc = {"uri": f"file://{base}/external/dep+/defs.bzl"}
+        text = FILES["dep/defs.bzl"]
+        document = dict(c.doc, languageId="starlark", version=1, text=text)
+        c.send("textDocument/didOpen", {"textDocument": document})
+        assert names(c.at("definition", 0, 10)) == [["other+", "lib.bzl"]]
+        assert time.monotonic() - start < 2
+        time.sleep(1)
+        assert not diagnostics(c), c.diagnostics
+
+        # Leave no Bazel clients waiting for the lock.
+        assert process.poll() is None
+        if Path("/proc").is_dir():
+            assert clients()
+        quit(c)
+        if Path("/proc").is_dir():
+            wait(lambda: not clients(), 3)
+        assert server() == pid, "Bazel's server restarted"
+        hold.unlink()
+        assert process.wait(timeout=30) == 0
+    finally:
+        hold.unlink(missing_ok=True)
+        subprocess.run([wrapper, "shutdown"], cwd=root, check=False)
+print("Busy Bazel integration passed")

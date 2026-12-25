@@ -56,15 +56,16 @@ impl CheckCommand {
             .map_err(|err| anyhow!("failed to initialize Bazel context: {}", err))?;
         if let Some(output_base) = self.output_base {
             bazel_cx.info.output_base = output_base.into();
+            *bazel_client.output_base().write() = bazel_cx.info.output_base.clone();
         }
         let builtins = load_bazel_builtins();
         let (fetch_repo_sender, _) = crossbeam_channel::unbounded();
         let interner = Arc::new(PathInterner::default());
         let loader = DefaultFileLoader::new(
-            bazel_client,
+            bazel_client.clone(),
             interner.clone(),
             bazel_cx.info.workspace.clone(),
-            bazel_cx.info.output_base.join("external"),
+            bazel_client.output_base(),
             fetch_repo_sender,
         );
 

@@ -18,6 +18,7 @@ mod event_loop;
 mod extensions;
 mod handlers;
 mod modules;
+mod navigation;
 mod server;
 mod task_pool;
 mod utils;

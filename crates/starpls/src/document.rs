@@ -14,6 +14,7 @@ use indexmap::IndexSet;
 use parking_lot::RwLock;
 use rustc_hash::FxHasher;
 use starpls_bazel::client::BazelClient;
+use starpls_bazel::client::MappingPending;
 use starpls_bazel::label::PartialParse;
 use starpls_bazel::label::RepoKind;
 use starpls_bazel::APIContext;
@@ -85,6 +86,8 @@ pub(crate) enum DocumentChangeKind {
 
 /// A collection of documents.
 pub(crate) struct DocumentManager {
+    // Rust buffers participate only in Bazel navigation, never Starlark analysis.
+    pub(crate) rust: HashMap<PathBuf, Arc<str>>,
     documents: HashMap<FileId, Document>,
     has_closed_or_opened_documents: bool,
     changed_file_ids: Vec<(FileId, DocumentChangeKind)>,
@@ -95,6 +98,7 @@ pub(crate) struct DocumentManager {
 impl DocumentManager {
     pub(crate) fn new(path_interner: Arc<PathInterner>, workspace: PathBuf) -> Self {
         Self {
+            rust: Default::default(),
             documents: Default::default(),
             has_closed_or_opened_documents: false,
             changed_file_ids: Default::default(),
@@ -104,6 +108,10 @@ impl DocumentManager {
     }
 
     pub(crate) fn open(&mut self, path: PathBuf, version: i32, contents: String) {
+        if crate::navigation::is_rust(&path) {
+            self.rust.insert(path, contents.into());
+            return;
+        }
         // Create/update the document with the given contents.
         self.has_closed_or_opened_documents = true;
         let (dialect, info) =
@@ -127,6 +135,7 @@ impl DocumentManager {
     }
 
     pub(crate) fn close(&mut self, path: &PathBuf) {
+        self.rust.remove(path);
         if let Some(file_id) = self.path_interner.lookup_by_path_buf(path) {
             self.has_closed_or_opened_documents = true;
             if let Some(document) = self.documents.get_mut(&file_id) {
@@ -224,7 +233,7 @@ pub(crate) struct DefaultFileLoader {
     bazel_client: Arc<dyn BazelClient>,
     interner: Arc<PathInterner>,
     workspace: PathBuf,
-    external_output_base: PathBuf,
+    output_base: Arc<RwLock<PathBuf>>,
     fetch_repo_sender: Sender<Task>,
 }
 
@@ -233,37 +242,55 @@ impl DefaultFileLoader {
         bazel_client: Arc<dyn BazelClient>,
         interner: Arc<PathInterner>,
         workspace: PathBuf,
-        external_output_base: PathBuf,
+        output_base: Arc<RwLock<PathBuf>>,
         fetch_repo_sender: Sender<Task>,
     ) -> Self {
         Self {
             bazel_client,
             interner,
             workspace,
-            external_output_base,
+            output_base,
             fetch_repo_sender,
         }
     }
 }
 
-struct ResolvedLabel {
-    resolved_path: PathBuf,
+pub(crate) struct ResolvedLabel {
+    pub(crate) resolved_path: PathBuf,
     canonical_repo: Option<String>,
 }
 
 impl DefaultFileLoader {
     fn resolve_label(&self, label: &Label, from: FileId) -> anyhow::Result<Option<ResolvedLabel>> {
         let from_path = self.interner.lookup_by_file_id(from);
+        self.resolve_from(label, &from_path)
+    }
+
+    pub(crate) fn resolve_from(
+        &self,
+        label: &Label,
+        from_path: &Path,
+    ) -> anyhow::Result<Option<ResolvedLabel>> {
+        if [label.repo(), label.package(), label.target()]
+            .iter()
+            .any(|part| {
+                part.contains('\\')
+                    || part.starts_with('/')
+                    || part.split('/').any(|p| matches!(p, "." | ".."))
+            })
+        {
+            return Ok(None);
+        }
         let mut canonical_repo_res = None;
         let (root, package) = match label.kind() {
             RepoKind::Canonical | RepoKind::Apparent => {
-                let name = self.canonical_repo(label, &from_path)?;
+                let name = self.canonical_repo(label, from_path)?;
                 let root = self.repo_root(&name);
                 canonical_repo_res = (!name.is_empty()).then_some(name);
                 (root, PathBuf::new())
             }
             RepoKind::Current => self
-                .resolve_workspace(&from_path)
+                .resolve_workspace(from_path)
                 .ok_or_else(|| anyhow!("not in a Bazel repository"))?,
         };
 
@@ -308,21 +335,40 @@ impl DefaultFileLoader {
         let from_repo = self
             .repo_for_path(from)
             .ok_or_else(|| anyhow!("{} is outside the Bazel project", from.display()))?;
-        self.bazel_client
+        let name = self
+            .bazel_client
             .resolve_repo_from_mapping(label.repo(), from_repo)?
             .ok_or_else(|| {
                 anyhow!(
                     "Could not resolve repository @{} from current repository mapping",
                     label.repo()
                 )
-            })
+            })?;
+        if !name.is_empty() && self.output_base().is_none() {
+            return Err(MappingPending.into());
+        }
+        Ok(name)
     }
 
-    fn repo_root(&self, canonical: &str) -> PathBuf {
+    /// Bazel reports this directory after startup if no previous session did.
+    pub(crate) fn output_base(&self) -> Option<PathBuf> {
+        let base = self.output_base.read();
+        base.is_absolute().then(|| base.clone())
+    }
+
+    fn external(&self) -> PathBuf {
+        self.output_base.read().join("external")
+    }
+
+    pub(crate) fn mapping_pending(&self, repo: &str) -> bool {
+        self.bazel_client.mapping_pending(repo)
+    }
+
+    pub(crate) fn repo_root(&self, canonical: &str) -> PathBuf {
         if canonical.is_empty() {
             self.workspace.clone()
         } else {
-            self.external_output_base.join(canonical)
+            self.external().join(canonical)
         }
     }
 
@@ -341,7 +387,7 @@ impl DefaultFileLoader {
                     Err(err) => {
                         if let Some(canonical_repo) = fetch_repo_on_err {
                             if !self
-                                .external_output_base
+                                .external()
                                 .join(&canonical_repo)
                                 .try_exists()
                                 .ok()
@@ -366,8 +412,8 @@ impl DefaultFileLoader {
         Ok((file_id, contents))
     }
 
-    fn repo_for_path<'a>(&self, path: &'a Path) -> Option<&'a str> {
-        match path.strip_prefix(&self.external_output_base) {
+    pub(crate) fn repo_for_path<'a>(&self, path: &'a Path) -> Option<&'a str> {
+        match path.strip_prefix(self.external()) {
             Ok(stripped) => stripped
                 .components()
                 .next()
@@ -508,7 +554,11 @@ impl FileLoader for DefaultFileLoader {
                 let ResolvedLabel {
                     resolved_path,
                     canonical_repo,
-                } = try_opt!(self.resolve_label(&label, from)?);
+                } = match self.resolve_label(&label, from) {
+                    // The file is analyzed again once the mapping arrives.
+                    Err(err) if err.is::<MappingPending>() => return Ok(None),
+                    label => try_opt!(label?),
+                };
 
                 let is_external = !resolved_path.starts_with(&self.workspace);
                 (
@@ -594,7 +644,7 @@ impl FileLoader for DefaultFileLoader {
                                 .collect(),
                         ),
                         RepoKind::Canonical => Some(
-                            fs::read_dir(&self.external_output_base)?
+                            fs::read_dir(self.external())?
                                 .filter_map(|entry| {
                                     let entry = entry.ok()?;
                                     entry.path().is_dir().then(|| LoadItemCandidate {

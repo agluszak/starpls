@@ -228,7 +228,9 @@ def exercise(c):
 
 with tempfile.TemporaryDirectory(prefix="starpls-index-") as temp:
     root = Path(temp)
-    os.environ["STARPLS_TEST_BAZEL"] = shutil.which("bazelisk") or "bazel"
+    os.environ["STARPLS_TEST_BAZEL"] = api["isolate"](
+        shutil.which("bazelisk") or "bazel"
+    )
     os.environ["USE_BAZEL_VERSION"] = api["PIN"]
     for folder in ["a", "b", "refs", "other", "ext", "tools/build_rules"]:
         (root / folder).mkdir(parents=True)

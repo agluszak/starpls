@@ -183,6 +183,57 @@ doc = documented(2)
     assert "Requested 1.2" in str(c.at("hover", 1, 35)), c.at("hover", 1, 35)
     assert "Upgrade testlib to 1.10" in str(actions(1, 35, 35)), actions(1, 35, 35)
     assert "more.MODULE.bazel" in str(request("documentLink")), request("documentLink")
+    wait_diagnostics("testlib 1.2 has a newer version available: 1.10")
+    module = c.doc
+    c.open(
+        "more.MODULE.bazel",
+        """single_version_override(module_name="testlib", version="1.3")
+bazel_dep(name="local", version="1.0")
+single_version_override(module_name="local", version="2.0")
+local_path_override(module_name="local", path="local")
+rust = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+rust.spec(
+    package = "anyhow",
+    version = "=1.0.9",
+)
+rust.spec(package="other", version="^1.0.0")
+other = use_extension("//:other.bzl", "crate")
+other.spec(package="unrelated", version="=1.0.0")
+""",
+    )
+    wait_diagnostics("anyhow 1.0.9 has a newer version available: 1.0.105")
+    warnings = [
+        d
+        for d in c.diagnostics[c.doc["uri"]]
+        if "newer version" in d["message"] or "but bazel_dep" in d["message"]
+    ]
+    assert len(warnings) == 3, warnings
+    assert "testlib to 1.3, but bazel_dep requests 1.2" in str(warnings)
+    assert "testlib 1.3 has a newer version available: 1.10" in str(warnings)
+    fix = actions(7, 16, 16)[0]["edit"]["changes"][c.doc["uri"]][0]
+    assert fix["newText"] == "=1.0.105" and fix["range"] == {
+        "start": {"line": 7, "character": 15},
+        "end": {"line": 7, "character": 21},
+    }, fix
+    c.send(
+        "textDocument/didChange",
+        {
+            "textDocument": dict(**c.doc, version=2),
+            "contentChanges": [
+                {"text": 'local_path_override(module_name="testlib", path="local")\n'}
+            ],
+        },
+    )
+    deadline = time.monotonic() + 10
+    while "newer version" in str(c.diagnostics[module["uri"]]):
+        assert time.monotonic() < deadline, c.diagnostics
+        request("documentSymbol")
+        time.sleep(0.04)
+    c.doc = module
+    assert not actions(1, 35, 35)
+    assert (root / "requests").read_text().splitlines() == [
+        "https://index.crates.io/an/yh/anyhow"
+    ]
     c.open(".bazelrc")
     assert "extra.bazelrc" in str(request("documentLink"))
     assert "extra.bazelrc" in str(c.at("definition", 0, 15))
@@ -261,15 +312,34 @@ with tempfile.TemporaryDirectory(prefix="starpls-ide-") as directory:
     (root / "extra.bazelrc").write_text("build:base --jobs=2\n")
     bazel = shutil.which("bazelisk") or "bazel"
     os.environ["USE_BAZEL_VERSION"] = api["PIN"]
+    # Isolate registry responses and the cache without changing Bazel's output base.
+    curl = root / "curl"
+    curl.write_text("""#!/usr/bin/env python3
+import sys
+with open("requests", "a") as log:
+    print(sys.argv[-1], file=log)
+for v in ["1.0.105", "1.0.99", "2.0.0-rc.1", "3.0.0"]:
+    print('{"name":"anyhow","vers":"%s","yanked":%s}' % (v, str(v == "3.0.0").lower()))
+print('"test-etag"', end="")
+""")
+    curl.chmod(0o755)
+    wrapper = root / "bazel-wrapper"
+    wrapper.write_text(f'#!/bin/sh\nunset XDG_CACHE_HOME\nexec "{bazel}" "$@"\n')
+    wrapper.chmod(0o755)
     try:
         with subprocess.Popen(
-            [api["SERVER"], "server", "--bazel_path", bazel]
+            [api["SERVER"], "server", "--bazel_path", wrapper]
             + (
                 ["--buildifier_path", os.environ["BUILDIFIER"]]
                 if os.getenv("BUILDIFIER")
                 else []
             ),
             cwd=root,
+            env=dict(
+                os.environ,
+                PATH=str(root) + os.pathsep + os.environ["PATH"],
+                XDG_CACHE_HOME=str(root / "cache"),
+            ),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
         ) as p:

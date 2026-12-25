@@ -46,6 +46,8 @@ jobs:
           tools/test-workspace
           tools/test-index
           tools/test-ide
+          tools/test-navigation
+          tools/test-busy
       - name: Verify and stage executable
         shell: bash
         env:

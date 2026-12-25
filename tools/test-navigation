@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Follow Bazel labels, Rust imports and generated files through the server.
+
+The Rust rules are local stubs, so no toolchain or registry crate is needed.
+"""
+
+import os
+import runpy
+import shlex
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+api = runpy.run_path(str(Path(__file__).with_name("test-workspace")))
+
+RULES = """def _impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".out")
+    ctx.actions.write(out, "", is_executable = True)
+    return [DefaultInfo(executable = out)]
+
+def _rule(**kwargs):
+    return rule(implementation = _impl, attrs = {
+        "srcs": attr.label_list(allow_files = True),
+        "deps": attr.label_list(),
+        "aliases": attr.label_keyed_string_dict(),
+        "crate": attr.label(),
+        "crate_name": attr.string(),
+        "crate_root": attr.label(allow_single_file = True),
+        "edition": attr.string(),
+        "version": attr.string(),
+    }, **kwargs)
+
+rust_library = _rule()
+rust_binary = _rule()
+rust_test = _rule(test = True)
+"""
+FILES = {
+    "MODULE.bazel": """bazel_dep(name = "crates")
+local_path_override(module_name = "crates", path = "crates")
+made = use_extension("//:made.bzl", "made")
+use_repo(made, "made")
+""",
+    "made.bzl": """def _repo(ctx):
+    ctx.file("BUILD.bazel")
+    ctx.file("defs.bzl", 'load("@crates//:rules.bzl", "rust_library")\\nx = rust_library\\n')
+
+_made = repository_rule(implementation = _repo)
+
+def _impl(_ctx):
+    _made(name = "made")
+
+made = module_extension(implementation = _impl)
+""",
+    "rules.bzl": RULES,
+    "BUILD.bazel": "",
+    "app/BUILD.bazel": """load("//:rules.bzl", "rust_binary", "rust_test")
+
+rust_binary(
+    name = "app",
+    srcs = glob(["src/**/*.rs"], exclude = ["src/skipped.rs"]) + [":gen"],
+    aliases = {"//lib:renamed": "short"},
+    deps = [
+        "//lib",
+        "//lib:renamed",
+        "@crates//:any-how",
+        "@crates//:ranged",
+    ],
+)
+
+rust_test(name = "app_test", crate = ":app")
+
+genrule(
+    name = "gen",
+    srcs = ["schema.txt"],
+    outs = ["gen.rs"],
+    cmd = "echo '// generated' > $@",
+)
+""",
+    "app/schema.txt": "",
+    "app/src/main.rs": """use any_how::{Context as _, Result};
+use lib::{self, inner::{A, B}};
+use short::C;
+use ranged::D;
+use std::fmt;
+
+fn main() {}
+""",
+    "app/src/skipped.rs": "",
+    "lib/BUILD.bazel": """load("//:rules.bzl", "rust_library")
+
+package(default_visibility = ["//visibility:public"])
+
+rust_library(name = "lib", srcs = ["src/lib.rs"], edition = "2024")
+
+rust_library(name = "renamed", srcs = ["other.rs"], crate_name = "original")
+""",
+    "lib/src/lib.rs": "",
+    "lib/other.rs": "",
+    "crates/MODULE.bazel": 'module(name = "crates")\n',
+    "crates/rules.bzl": RULES,
+    "crates/BUILD.bazel": """package(default_visibility = ["//visibility:public"])
+
+alias(name = "any-how", actual = "//any-how-1.0.9:any_how")
+
+alias(name = "ranged", actual = "//ranged-2.1.0:ranged")
+""",
+} | {
+    f"crates/{name}-{version}/{file}": text
+    for name, version in [("any-how", "1.0.9"), ("ranged", "2.1.0")]
+    for file, text in {
+        "src/lib.rs": "",
+        "BUILD.bazel": f"""load("//:rules.bzl", "rust_library")
+
+rust_library(
+    name = "{name.replace("-", "_")}",
+    srcs = glob(["**/*.rs"]),
+    crate_root = "src/lib.rs",
+    tags = ["cargo-bazel", "crate-name={name}"],
+    version = "{version}",
+    visibility = ["//visibility:public"],
+)
+""",
+    }.items()
+}
+# Keep these unsaved. Bazel would need the real rules_rust to load them.
+SPECS = """
+crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+crate.spec(package = "any-how", version = "=1.0.9")
+crate.spec(package = "ranged", version = "2")
+"""
+
+
+def exercise(c, output):
+    root = c.root
+
+    def at(method, name, word, text=None):
+        """Query the first occurrence of word, after its first character."""
+        c.open(name, text)
+        text = text or (root / name).read_text()
+        before = text[: text.index(word) + 1]
+        return c.at(method, before.count("\n"), len(before.rsplit("\n", 1)[-1]))
+
+    def hover(*args):
+        result = at("hover", *args)
+        return result and result["contents"]["value"]
+
+    def jumps(*args):
+        return [
+            (loc["uri"].removeprefix(root.as_uri()), loc["range"]["start"]["line"])
+            for loc in at("declaration", *args) or []
+        ]
+
+    c.request("initialize", rootUri=root.as_uri(), capabilities={})
+    c.send("initialized", {})
+    c.open("MODULE.bazel", FILES["MODULE.bazel"] + SPECS)
+
+    # Editors join hovers from all servers. Bazel can be busy for minutes, and
+    # this must not hold back rust-analyzer's answer.
+    main = "app/src/main.rs"
+    start = time.monotonic()
+    assert hover(main, "main()") is None
+    text = hover(main, "any_how")
+    assert "`@crates//:any-how`" in text and "//app:app" in text, text
+    assert time.monotonic() - start < 2 and (root / "hold").exists()
+    # The pin is known without Bazel.
+    assert jumps(main, "any_how") == [("/MODULE.bazel", 6)]
+    (root / "hold").unlink()
+    deadline = time.monotonic() + 30
+    while len(jumps(main, "any_how")) != 2 and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    # Declaration leads to the resolved target and to the pin, and works from
+    # any part of the use tree.
+    for word in ["any_how", "Context", "Result"]:
+        found = jumps(main, word)
+        assert len(found) == 2, found
+        assert found[0][0].endswith("/any-how-1.0.9/BUILD.bazel"), found
+        assert found[1] == ("/MODULE.bazel", 6), found
+    text = hover(main, "any_how")
+    assert "any-how 1.0.9" in text and "docs.rs/any-how/1.0.9/" in text, text
+    assert "crate.spec" in text and "`=1.0.9`" in text and "src/lib.rs" in text, text
+    # The resolved version comes from the target when the spec is a range.
+    text = hover(main, "ranged")
+    assert "ranged 2.1.0" in text and "MODULE.bazel#L8" in text, text
+
+    assert jumps(main, "lib::") == [("/lib/BUILD.bazel", 4)]
+    assert jumps(main, "B}") == [("/lib/BUILD.bazel", 4)]
+    assert jumps(main, "short") == [("/lib/BUILD.bazel", 6)]
+    # Outside an import, go to the owning target. Standard imports and Rust
+    # definitions stay with rust-analyzer.
+    assert jumps(main, "main()") == [("/app/BUILD.bazel", 3)]
+    assert jumps("app/src/skipped.rs", "", " ") == []
+    assert hover(main, "std::") is None
+    assert at("definition", main, "any_how") is None
+    assert "//lib" in hover(main, "lib", "// é😀\nuse lib::X;\n")
+
+    # Labels: hover explains the target, declaration opens its crate root.
+    build = "app/BUILD.bazel"
+    text = hover(build, '"//lib"')
+    assert "`rust_library`" in text and "edition 2024" in text, text
+    assert "src/lib.rs" in text and "//visibility:public" in text, text
+    assert jumps(build, '"//lib"') == [("/lib/src/lib.rs", 0)]
+    assert jumps(build, '"//lib:renamed"') == [("/lib/other.rs", 0)]
+    assert jumps(build, '":app"') == [("/app/src/main.rs", 0)]
+    text = hover(build, '"@crates//:any-how"')
+    assert "Alias of" in text and "1.0.9" in text, text
+    found = jumps(build, '"@crates//:any-how"')
+    assert len(found) == 1, found
+    assert found[0][0].endswith("/any-how-1.0.9/src/lib.rs"), found
+
+    # References include targets used through rules loaded from .bzl files.
+    c.open("lib/BUILD.bazel")
+    refs = c.request(
+        "textDocument/references",
+        textDocument=c.doc,
+        position={"line": 4, "character": 23},
+        context={"includeDeclaration": True},
+    )
+    found = {
+        (r["uri"].removeprefix(root.as_uri()), r["range"]["start"]["line"])
+        for r in refs
+    }
+    assert found == {("/lib/BUILD.bazel", 4), ("/app/BUILD.bazel", 7)}, found
+
+    # Generated files: both the convenience symlink and the real output path.
+    for name in ["bazel-bin/app/gen.rs", output]:
+        assert jumps(name, "") == [("/app/BUILD.bazel", 17), ("/app/schema.txt", 0)]
+        text = hover(name, "")
+        assert "Generated by [//app:gen]" in text and "schema.txt" in text, text
+
+    # Files in other repositories have their own mapping. The one for modules
+    # arrived with the main mapping. Others load when needed, without a warning.
+    external = output.parents[6] / "external"
+    calls = (root / "calls").read_text().splitlines()
+    assert len(calls) == 2 and "gone+" in calls[0], calls
+    assert "crates+" in calls[1] and "gone+" not in calls[1], calls
+    made = external / "+made+made/defs.bzl"
+    c.doc = {"uri": f"file://{made}"}
+    document = dict(c.doc, languageId="starlark", version=1, text=made.read_text())
+    c.send("textDocument/didOpen", {"textDocument": document})
+    c.request("textDocument/documentLink", textDocument=c.doc)
+    deadline = time.monotonic() + 10
+    while not (root / "waiting").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert (root / "waiting").exists()
+    c.request("textDocument/documentLink", textDocument=c.doc)
+    assert not c.diagnostics.get(c.doc["uri"]), c.diagnostics
+    c.send(
+        "textDocument/definition",
+        dict(textDocument=c.doc, position={"line": 0, "character": 12}),
+        id=(seq := next(c.ids)),
+    )
+    (root / "hold-made").unlink()
+    found = c.response(seq)
+    assert [f["uri"].rsplit("/", 1)[-1] for f in found] == ["rules.bzl"], found
+    assert not c.diagnostics.get(c.doc["uri"]), c.diagnostics
+
+    c.request("shutdown")
+    c.send("exit", {})
+
+
+with tempfile.TemporaryDirectory(prefix="starpls-nav-") as directory:
+    root = Path(directory).resolve()
+    for name, text in FILES.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    bazel = api["isolate"](shutil.which("bazelisk") or shutil.which("bazel"))
+    os.environ["USE_BAZEL_VERSION"] = api["PIN"]
+    # Hold the repository mapping to imitate a busy Bazel server.
+    (root / "hold").touch()
+    (root / "hold-made").touch()
+    wrapper = root / "bazel-wrapper"
+    wrapper.write_text(f"""#!/bin/sh
+cd {shlex.quote(str(root))}
+case "$*" in *dump_repo_mapping*)
+    while [ -e hold ]; do sleep 0.05; done
+    echo "$*" >> calls ;;
+esac
+case "$*" in *dump_repo_mapping*+made+made*)
+    touch waiting
+    while [ -e hold-made ]; do sleep 0.05; done ;;
+esac
+exec {shlex.quote(bazel)} "$@"
+""")
+    wrapper.chmod(0o755)
+    try:
+        subprocess.run([bazel, "build", "//app:all", "@made//:all"], cwd=root, check=True)
+        output = (root / "bazel-bin/app/gen.rs").resolve()
+        # A removed dependency can leave its directory behind.
+        (output.parents[6] / "external/gone+").mkdir()
+        with subprocess.Popen(
+            [api["SERVER"], "server", "--bazel_path", wrapper],
+            cwd=root,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        ) as p:
+            try:
+                exercise(api["Client"](p, root), output)
+                assert p.wait(timeout=10) == 0
+            finally:
+                (root / "hold").unlink(missing_ok=True)
+                (root / "hold-made").unlink(missing_ok=True)
+                if p.poll() is None:
+                    p.kill()
+    finally:
+        subprocess.run([bazel, "shutdown"], cwd=root, check=False)
+print("Navigation integration passed")

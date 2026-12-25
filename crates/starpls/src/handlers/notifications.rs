@@ -24,6 +24,9 @@ pub(crate) fn did_close_text_document(
 ) -> anyhow::Result<()> {
     let path = convert::path_buf_from_url(&params.text_document.uri)?;
     server.document_manager.write().close(&path);
+    if crate::modules::is_module(&path) {
+        server.scan_dependencies();
+    }
     // A discarded new buffer has no on-disk summary to restore.
     if server.workspace.files.contains_key(&path) && matches!(path.try_exists(), Ok(false)) {
         std::sync::Arc::make_mut(&mut server.workspace).remove(&path, &mut server.analysis);
@@ -37,7 +40,9 @@ pub(crate) fn did_change_text_document(
 ) -> anyhow::Result<()> {
     let mut document_manager = server.document_manager.write();
     let path = convert::path_buf_from_url(&params.text_document.uri)?;
-    if let Some(file_id) = document_manager.lookup_by_path_buf(&path) {
+    if let Some(text) = document_manager.rust.get_mut(&path) {
+        *text = apply_document_content_changes(text.to_string(), params.content_changes).into();
+    } else if let Some(file_id) = document_manager.lookup_by_path_buf(&path) {
         let Some(document) = document_manager.get(file_id) else {
             return Ok(());
         };
@@ -53,6 +58,9 @@ pub(crate) fn did_save_text_document(
     params: lsp_types::DidSaveTextDocumentParams,
 ) -> anyhow::Result<()> {
     let path = convert::path_buf_from_url(&params.text_document.uri)?;
+    if crate::navigation::is_rust(&path) {
+        return Ok(());
+    }
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -110,8 +118,7 @@ fn supports_watching(server: &Server) -> bool {
 
 pub(crate) fn initialized(server: &mut Server) -> anyhow::Result<()> {
     if supports_watching(server) {
-        let pattern =
-            "**/{.bazelignore,REPO.bazel,BUILD,BUILD.bazel,MODULE.bazel,MODULE.bazel.lock,*.MODULE.bazel,*.bzl,*.bazelrc,.bazelrc,bazelrc,prelude_bazel}";
+        let pattern = "**/{.bazelignore,REPO.bazel,BUILD,BUILD.bazel,MODULE.bazel,MODULE.bazel.lock,*.MODULE.bazel,*.bzl,*.bazelrc,.bazelrc,bazelrc,prelude_bazel}";
         let options = serde_json::json!({"watchers":[{"globPattern":pattern}]});
         let registration = lsp_types::Registration {
             id: "starpls-bazel-files".into(),

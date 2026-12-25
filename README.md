@@ -36,16 +36,31 @@ with `chmod +x starpls`, and put it on PATH. Configure your editor to launch
 - Calls and keyword arguments marked with an explicit `Deprecated:` section in their documentation show the migration advice at the call site. This works through aliases for resolved functions, rules and symbolic macros. For instructions such as `Deprecated: Use new_name instead.`, Starpls can rename a keyword or switch to an available callable from the same module. It checks keyword names, required arguments and inferred types. It can add a missing load, including an explicit cross-module replacement such as `Deprecated: Use //pkg:api.bzl%current instead.`. Positional arguments must retain their parameter names. Literal list, tuple and dictionary spreads are checked before offering the edit. Dynamic spreads keep the warning only.
 - Rename a top-level Starlark export or a literal BUILD target across the workspace. Explicit import aliases keep their local spelling. Find References and Rename check label attributes against the live Bazel rule schema. Rename preserves repository prefixes and stops on ambiguous macros.
 - Jump from `bazel_dep`, `use_extension` and `use_repo` to modules, extension definitions and generated repositories. Starpls resolves mappings and fetches missing repositories in the background. Saving a module file invalidates the mapping cache.
+- Start while a build is running. Bazel runs one command at a time in a workspace, so Starpls first uses the repository mappings and native rules from its last session, then replaces them once Bazel answers. The first time you open a workspace during a build, jumps into other repositories start to work when that build ends. Rename asks you to try again while Bazel is busy.
 - In `.bazelrc`, type `build:ci --jo` for command-specific completions or hover over a flag for documentation. Starpls reads `help flags-as-proto` from the selected Bazel executable and refreshes the catalog when the worktree's `.bazelversion` changes. Use Bazelisk to follow that pin.
 - Go to definition follows chains of re-exports to the original symbol. If a link is missing or cyclic, navigation stops at the last resolved declaration.
 - A background Bazel query supplements local completions with macro-generated targets. Saving an indexed BUILD file refreshes its package. For shared Starlark edits, Starpls follows indexed local loads and refreshes the affected packages together. Unknown callers and structural changes can trigger a full query. Concurrent edits are coalesced. Local suggestions remain available if Bazel fails.
+
+### Reading Rust in Bazel projects
+
+Run Starpls next to rust-analyzer on Rust files to connect them with the Bazel graph. Rust-analyzer keeps Go to Definition, completion and editing. Starpls adds to hover and answers Go to Declaration.
+
+- On an import, hover shows the providing label, the target that depends on it, its Rust source, the resolved crate version and its `crate.spec`. Go to Declaration lists the providing target and the `crate.spec`. Renamed crates and `aliases` work too, as do crates from Cargo manifests whose labels appear in `deps`.
+- Elsewhere in a Rust file, Go to Declaration opens the targets that compile it.
+- In a generated file, Go to Declaration lists the generating target, its inputs, its tools and the rule definition. Hover over the first line for the same links.
+- In BUILD files, hover over a label for the target's kind, visibility, crate, edition and direct dependencies, including through aliases into external repositories. Go to Declaration opens the crate root, and Go to Definition still opens the target.
+
+Starpls reads targets as written in BUILD files. It doesn't see targets created by macros, evaluate `select()` or calls such as `all_crate_deps()`, or find the owner of a file whose `srcs` are computed. While Bazel is busy, hovers on Rust imports may omit external targets. They never wait, so rust-analyzer's hovers aren't delayed.
 
 ### Editing with the development server
 
 - Select a literal in a top-level statement to extract a variable. Use code actions on a label to switch between relative and absolute spelling, fix an unambiguous typo or create a missing filegroup. On an unresolved external load, Starpls can suggest a direct dependency when it knows a stable version.
 - To move a self-contained native `filegroup` or `alias`, rename it to `//destination:unchanged_name`. The destination needs a BUILD file. Starpls preserves access from the original package and updates direct label references. Review the diff for visibility of inputs. Moving a .bzl file in a client supporting `workspace/willRenameFiles` also adjusts loads.
-- In MODULE.bazel, complete module names, versions, extension names and generated repositories. Hover over a dependency to compare requested and resolved versions. The graph comes from `bazel mod graph --output=json --extension_info=all --nofetch --lockfile_mode=off` when available. Cached lockfile entries and local declarations still provide suggestions with a cold or incomplete graph.
-- Starpls reads `--registry=file://…` from workspace rc files. For direct dependencies in a trusted HTTPS registry, pass `server --registry_url https://bcr.bazel.build`. This optional lookup uses curl and sends the names of direct dependencies to that registry. Metadata is cached under `$XDG_CACHE_HOME/starpls` or `~/.cache/starpls`. Stable upgrades skip known yanked versions.
+- In MODULE.bazel, complete module names, versions, extension names and generated repositories. Hover over a dependency to compare requested and resolved versions. The graph comes from `bazel mod graph --output=json --extension_info=all --nofetch` when available. Cached lockfile entries and local declarations still provide suggestions with a cold or incomplete graph.
+- Starpls highlights outdated `bazel_dep` and `single_version_override` versions and offers an upgrade quick fix on each literal. A separate warning flags disagreements between them. A `local_path_override` suppresses both checks, including across literal `include()` calls.
+- For the `crate` extension from `@rules_rust//crate_universe:extensions.bzl`, Starpls checks exact pins such as `crate.spec(package = "anyhow", version = "=1.0.105")`. The quick fix preserves the `=`. Both registries skip prereleases and known yanked versions.
+- Opening or editing a module file automatically checks versioned dependency names against the Bazel Central Registry and the crates.io sparse index using curl. A custom `--registry` in the workspace rc disables the default BCR lookup. Starpls reads local `file://` registries directly. Use `server --registry_url https://example.org` to select a trusted HTTPS Bazel registry.
+- Starpls shares metadata across workspaces in `$XDG_CACHE_HOME/starpls` or `~/.cache/starpls`. Each package URL is checked at most once per 24 hours, including failed attempts. Refreshes reuse HTTP ETags when available and keep the last successful result offline.
 - In rc files, follow imports and named configurations, rename a configuration, or hover to preview its options in command order. Preview follows indexed workspace imports and expands nested configurations. Machine-specific rc files and command-line overrides can change the final invocation.
 - Enable inlay hints in the editor for assignment types and positional parameter names. The server also supplies semantic tokens and document links. For formatting, pass `server --buildifier_path /absolute/path/to/buildifier`. Buildifier receives the buffer on stdin and its filename via `-path`.
 
@@ -69,7 +84,7 @@ demo = rule(
 )
 ```
 
-Control-flow analysis narrows union types through comparisons with `None`, truthiness, boolean guards and `type(x)` checks. It tracks exits through `fail()` and joins loop input and back-edge types. The checker infers provider fields, literal dictionary entries, `select` alternatives, depset elements, macro parameters and simple cross-module returns. Typed docstring entries such as `value (int): Count.` under `Args:` and `string: Description.` under `Returns:` supplement explicit annotations. [PEP 484 type comments](https://peps.python.org/pep-0484/#type-comments) can describe helper functions.
+Control-flow analysis narrows union types through comparisons with `None`, truthiness, boolean guards and `type(x)` checks. It tracks exits through `fail()`. It does not follow loop back edges. The checker infers provider fields, literal dictionary entries, `select` alternatives, depset elements, macro parameters and simple cross-module returns. Typed docstring entries such as `value (int): Count.` under `Args:` and `string: Description.` under `Returns:` supplement explicit annotations. [PEP 484 type comments](https://peps.python.org/pep-0484/#type-comments) can describe helper functions.
 
 ```python
 def example(enabled):
@@ -173,7 +188,7 @@ server and verifies its version on each supported platform before publishing.
 
 ## Known Issues
 
-- Loop analysis uses a single back-edge pass. Functions with conditional returns may still need a return annotation.
+- After or inside a loop, a variable has the combined type of its assignments that precede the use. Later assignments in the loop body aren't considered. Functions with conditional returns may still need a return annotation.
 - Type checker shows some false positives, especially when the definitions from the builtins proto are incorrect.
     - Because of these two issues, some type checking diagnostics are currently set to display as warnings.
 - External navigation needs a working Bazel module graph. If fetching fails, run `bazel fetch //...` in the workspace to inspect the error.

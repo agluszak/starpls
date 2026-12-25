@@ -166,8 +166,7 @@ pub(crate) fn quick_fixes(
             .as_ref()
             .is_none_or(|only| only.iter().any(|k| matches!(k.as_str(), "" | "quickfix")))
             && let Some((title, edit)) =
-                crate::modules::suggestions(snapshot, &path, params.range.start)
-                    .and_then(|r| r.upgrade)
+                crate::modules::upgrade(snapshot, &path, params.range.start)
         {
             fixes.push(
                 CodeAction {
@@ -486,7 +485,7 @@ fn symbols(
 // but insert :new at the end so renaming keeps the package unchanged.
 fn reference_range(symbol: &Symbol, range: TextRange) -> TextRange {
     if range.is_empty()
-        && let Symbol::Target(label) = symbol
+        && let Symbol::Target(label) | Symbol::Ambiguous(label) = symbol
         && let Some((_, name)) = label.split_once(':')
     {
         return TextRange::new(range.end() - TextSize::of(name), range.end());
@@ -505,9 +504,10 @@ pub(crate) fn label_references(
         return Ok(None);
     };
     let root = parse_module(&source(snapshot, path)?, &mut |_| {}).syntax();
-    let Some((Symbol::Target(label), _, _)) = symbols(ws, &root, info, is_build(path))
-        .into_iter()
-        .find(|(symbol, range, _)| reference_range(symbol, *range).contains_inclusive(pos))
+    let Some((Symbol::Target(label) | Symbol::Ambiguous(label), _, _)) =
+        symbols(ws, &root, info, is_build(path))
+            .into_iter()
+            .find(|(symbol, range, _)| reference_range(symbol, *range).contains_inclusive(pos))
     else {
         return Ok(None);
     };
@@ -520,7 +520,8 @@ pub(crate) fn label_references(
         let syntax = parse_module(&text, &mut |_| {}).syntax();
         let lines = LineIndex::new(&text);
         for (symbol, range, _) in symbols(ws, &syntax, info, is_build(path)) {
-            if !matches!(symbol,Symbol::Target(ref other) if other==&label) {
+            if !matches!(symbol,Symbol::Target(ref other) | Symbol::Ambiguous(ref other) if other==&label)
+            {
                 continue;
             }
             let range = reference_range(&symbol, range);
@@ -736,10 +737,11 @@ mod tests {
             Arc::new(BazelCLI::default()),
             interner,
             root.clone(),
-            root.join("external"),
+            Arc::new(parking_lot::RwLock::new(root.clone())),
             crossbeam_channel::unbounded().0,
         );
-        let mut analysis = Analysis::new(Arc::new(loader), Default::default());
+        let loader = Arc::new(loader);
+        let mut analysis = Analysis::new(loader.clone(), Default::default());
         let mut workspace = Workspace::new(root.clone());
         Arc::make_mut(&mut workspace.rules).insert(
             "filegroup".into(),
@@ -749,21 +751,38 @@ mod tests {
             ]
             .into(),
         );
-        for (file,text) in [
-            ("defs.bzl","def answer():\n    return 42\n"),
-            ("alias.bzl","load(\":defs.bzl\", a = \"answer\")\nx = a()\n"),
-            ("import.bzl","load(\"//:defs.bzl\", \"answer\")\nx = answer()\ndef f(answer):\n    return answer\n"),
-            ("BUILD.bazel","filegroup(name=\"alpha\")\nfilegroup(name=\"beta\", srcs=[\":alpha\"], tags=[\":alpha\"])\ncustom(name=\"macro\")\n"),
-            ("sub/BUILD","filegroup(name=\"dep\", srcs=[\"//:alpha\"])\nx = select({\"//:beta\": []})\n"),
-            ("missing.bzl","load(\":defs.bzl\", \"other\")\nx = answer()\n")
-        ]{
-            let path=root.join(file);
-            let summary=summarize(&root,&path,text).unwrap();
-            workspace.update(path.clone(),summary,&mut analysis);
-            docs.open(path,1,text.to_owned());
+        for (file, text) in [
+            ("defs.bzl", "def answer():\n    return 42\n"),
+            (
+                "alias.bzl",
+                "load(\":defs.bzl\", a = \"answer\")\nx = a()\n",
+            ),
+            (
+                "import.bzl",
+                "load(\"//:defs.bzl\", \"answer\")\nx = answer()\ndef f(answer):\n    return answer\n",
+            ),
+            (
+                "BUILD.bazel",
+                "filegroup(name=\"alpha\")\nfilegroup(name=\"beta\", srcs=[\":alpha\"], tags=[\":alpha\"])\ncustom(name=\"macro\")\n",
+            ),
+            (
+                "sub/BUILD",
+                "filegroup(name=\"dep\", srcs=[\"//:alpha\"])\nx = select({\"//:beta\": []})\n",
+            ),
+            (
+                "missing.bzl",
+                "load(\":defs.bzl\", \"other\")\nx = answer()\n",
+            ),
+        ] {
+            let path = root.join(file);
+            let summary = summarize(&root, &path, text).unwrap();
+            workspace.update(path.clone(), summary, &mut analysis);
+            docs.open(path, 1, text.to_owned());
         }
         workspace.ready = true;
         ServerSnapshot {
+            pending_mapping: Default::default(),
+            loader,
             request: None,
             workspace: Arc::new(workspace),
             config: Default::default(),

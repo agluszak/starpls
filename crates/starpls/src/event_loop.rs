@@ -54,7 +54,12 @@ pub(crate) enum Task {
         std::sync::Weak<()>,
         std::sync::Arc<crate::modules::Registry>,
     ),
+    Dependencies(std::sync::Weak<()>, crate::modules::Dependencies),
+    Versions(Vec<crate::modules::Lookup>),
     MappingReady,
+    Rules(Result<Box<starpls_bazel::Builtins>, String>),
+    BazelFailed(String),
+    WaitForMapping(lsp_server::Request, String),
     AnalysisRequested(Vec<FileId>),
     /// A new set of diagnostics has been processed and is ready for forwarding.
     DiagnosticsReady(Vec<(FileId, i32, Vec<lsp_types::Diagnostic>)>),
@@ -93,6 +98,12 @@ pub fn process_connection(
 
 impl Server {
     fn run(mut self) -> anyhow::Result<()> {
+        let result = self.serve();
+        self.bazel_client.close();
+        result
+    }
+
+    fn serve(&mut self) -> anyhow::Result<()> {
         while let Some(event) = self.next_event() {
             if let Event::Message(lsp_server::Message::Request(ref req)) = event {
                 if self.connection.handle_shutdown(req)? {
@@ -168,11 +179,13 @@ impl Server {
                 Some(DocumentSource::Editor(version)) => version,
                 _ => continue,
             };
-            let diagnostics = self
-                .diagnostics_manager
-                .get_diagnostics(file_id)
-                .cloned()
-                .collect::<Vec<_>>();
+            let mut diagnostics = self.diagnostics_manager.get_diagnostics(file_id, version);
+            self.checks.dependencies.diagnostics(
+                file_id,
+                version,
+                &self.workspace.registry,
+                &mut diagnostics,
+            );
             let path = document_manager.lookup_by_file_id(file_id);
             let uri = convert::uri_from_path(path)?;
 
@@ -191,11 +204,29 @@ impl Server {
     }
 
     fn update_diagnostics(&mut self, mut file_ids: Vec<FileId>) {
-        // MappingReady will schedule these again. Avoid transient missing-load
-        // diagnostics while the initial repository mapping is being fetched.
-        if self.bazel_client.mapping_pending("") {
+        let modules = {
             let docs = self.document_manager.read();
-            file_ids.retain(|&id| !docs.get(id).is_some_and(|doc| doc.contents.contains('@')));
+            file_ids
+                .iter()
+                .any(|&id| crate::modules::is_module(&docs.lookup_by_file_id(id)))
+        };
+        if modules {
+            self.scan_dependencies();
+        }
+        // Native rules would look undefined. They arrive shortly after startup.
+        if !self.rules_ready {
+            let docs = self.document_manager.read();
+            file_ids.retain(|&id| crate::bazelrc::is_rc(&docs.lookup_by_file_id(id)));
+        }
+        // MappingReady will schedule these again. Avoid transient missing-load
+        // diagnostics while the repository mapping is being fetched.
+        {
+            let docs = self.document_manager.read();
+            file_ids.retain(|&id| {
+                !docs.get(id).is_some_and(|doc| {
+                    self.awaiting_mapping(&docs.lookup_by_file_id(id), &doc.contents)
+                })
+            });
         }
         if file_ids.is_empty() {
             return;
@@ -246,6 +277,13 @@ impl Server {
         self.handle_request(req);
     }
 
+    fn reanalyze(&mut self) {
+        self.analysis.apply_change(Default::default());
+        self.resume_requests();
+        self.force_analysis_for_files
+            .extend(self.document_manager.read().open_files());
+    }
+
     fn resume_requests(&mut self) {
         for req in std::mem::take(&mut self.deferred_requests) {
             self.handle_request(req);
@@ -261,15 +299,42 @@ impl Server {
             .is_some_and(|id| self.pending_files.contains(&id) || self.fetching_files.contains(&id))
     }
 
+    /// Whether the answer can lack something that a new repository mapping
+    /// provides. Other servers answer for Rust, so never hold those requests back.
+    fn outdated(&self, req: &lsp_server::Request) -> bool {
+        request_path(req).is_some_and(|path| {
+            !crate::navigation::is_rust(&path)
+                && self
+                    .loader
+                    .repo_for_path(&path)
+                    .is_some_and(|repo| self.bazel_client.mapping_refreshing(repo))
+        })
+    }
+
     fn handle_request(&mut self, req: lsp_server::Request) {
         if self.req_queue.incoming.is_completed(&req.id) {
+            return;
+        }
+        // The Rust server owns editing, formatting and symbol definitions.
+        if request_path(&req).is_some_and(|p| crate::navigation::is_rust(&p))
+            && !matches!(
+                req.method.as_str(),
+                "textDocument/hover" | "textDocument/declaration"
+            )
+        {
+            self.respond(lsp_server::Response::new_ok(req.id, ()));
             return;
         }
         if self.handle_bazelrc(&req) {
             return;
         }
+        if !self.rules_ready && !request_path(&req).is_some_and(|p| crate::navigation::is_rust(&p))
+        {
+            self.deferred_requests.push(req);
+            return;
+        }
         // A cold mapping must not yield a spurious empty definition. Only
-        // defer requests for files that can depend on the main mapping.
+        // defer requests for files that can depend on it.
         let navigation = matches!(
             req.method.as_str(),
             "textDocument/definition"
@@ -280,15 +345,14 @@ impl Server {
         );
         let waiting = navigation
             && (self.waiting_for_fetch(&req)
-                || (self.bazel_client.mapping_pending("")
-                    && request_path(&req).is_some_and(|path| {
-                        let docs = self.document_manager.read();
-                        path.ends_with("MODULE.bazel")
-                            || docs
-                                .lookup_by_path_buf(&path)
-                                .and_then(|id| docs.get(id))
-                                .is_some_and(|doc| doc.contents.contains('@'))
-                    })));
+                || request_path(&req).is_some_and(|path| {
+                    let docs = self.document_manager.read();
+                    (path.ends_with("MODULE.bazel") && self.bazel_client.mapping_pending(""))
+                        || docs
+                            .lookup_by_path_buf(&path)
+                            .and_then(|id| docs.get(id))
+                            .is_some_and(|doc| self.awaiting_mapping(&path, &doc.contents))
+                }));
         if waiting
             || (matches!(
                 req.method.as_str(),
@@ -299,6 +363,16 @@ impl Server {
             ) && !self.workspace.ready)
         {
             self.deferred_requests.push(req);
+            return;
+        }
+        // An old or missing mapping can hide callers. Don't wait for a build: by
+        // then the position can point to something else.
+        if req.method == "textDocument/rename" && self.outdated(&req) {
+            self.respond(lsp_server::Response::new_err(
+                req.id,
+                lsp_server::ErrorCode::RequestFailed as i32,
+                "Bazel is busy. Rename once the running command finishes.".to_owned(),
+            ));
             return;
         }
         RequestDispatcher::new(req, self)
@@ -316,7 +390,7 @@ impl Server {
             .on::<lsp_types::request::WorkspaceSymbolRequest>(requests::workspace_symbols)
             .on::<lsp_types::request::DocumentSymbolRequest>(requests::document_symbols)
             .on::<lsp_types::request::GotoDefinition>(requests::goto_definition)
-            .on::<lsp_types::request::GotoDeclaration>(requests::goto_definition)
+            .on::<lsp_types::request::GotoDeclaration>(crate::navigation::declaration)
             .on::<lsp_types::request::HoverRequest>(requests::hover)
             .on::<lsp_types::request::References>(requests::find_references)
             .on::<lsp_types::request::SignatureHelpRequest>(requests::signature_help)
@@ -353,9 +427,16 @@ impl Server {
 
     fn handle_task(&mut self, task: Task) {
         match task {
+            Task::Dependencies(token, dependencies) => {
+                if token.upgrade().is_some() {
+                    self.checks.dependencies = dependencies;
+                    self.check_versions();
+                }
+            }
+            Task::Versions(entries) => self.versions_ready(entries),
             Task::Modules(token, registry) => {
                 if token.upgrade().is_some() {
-                    std::sync::Arc::make_mut(&mut self.workspace).registry = registry;
+                    self.set_registry(registry);
                 }
             }
             Task::Indexed(token, mut entries, cache, registry) => {
@@ -364,9 +445,6 @@ impl Server {
                 }
                 self.scan_cache = std::sync::Arc::new(cache);
                 let workspace = std::sync::Arc::make_mut(&mut self.workspace);
-                if !workspace.registry.graph_loaded {
-                    workspace.registry = registry;
-                }
                 workspace.disk_loads = entries
                     .iter()
                     .map(|(p, info)| (p.clone(), info.loads.clone()))
@@ -418,6 +496,9 @@ impl Server {
                 }
                 let first_scan = !workspace.ready;
                 workspace.ready = true;
+                if !workspace.registry.graph_loaded {
+                    self.set_registry(registry);
+                }
                 if first_scan && self.target_query.is_none() {
                     self.refresh_targets(None);
                 }
@@ -430,11 +511,18 @@ impl Server {
                         .filter(|name|matches!(self.bazel_client.resolve_repo_from_mapping(name, ""),Ok(Some(repo)) if repo.is_empty()))
                         .map(|name|format!("@{name}")).collect());
                 }
-                self.analysis.apply_change(Default::default());
-                self.resume_requests();
-                self.force_analysis_for_files
-                    .extend(self.document_manager.read().open_files());
+                let saved = self.bazel_client.saved();
+                if !saved.output_base.as_os_str().is_empty() {
+                    let root = self.workspace.root.clone();
+                    std::thread::spawn(move || crate::bazel::save(&root, &saved));
+                }
+                self.reanalyze();
             }
+            Task::Rules(rules) => {
+                self.set_rules(rules);
+                self.reanalyze();
+            }
+            Task::BazelFailed(message) => self.bazel_failed(&message),
             Task::AnalysisRequested(file_ids) => self.analysis_requested_for_files = Some(file_ids),
             Task::DiagnosticsReady(diagnostics) => {
                 let docs = self.document_manager.read();
@@ -444,7 +532,7 @@ impl Server {
                         continue;
                     }
                     self.diagnostics_manager
-                        .set_diagnostics(file_id, diagnostics);
+                        .set_diagnostics(file_id, version, diagnostics);
                 }
             }
             Task::ResponseReady(resp) => {
@@ -455,6 +543,13 @@ impl Server {
                     self.deferred_requests.push(req);
                 } else {
                     self.respond(resp);
+                }
+            }
+            Task::WaitForMapping(req, repo) => {
+                if self.bazel_client.mapping_pending(&repo) {
+                    self.deferred_requests.push(req);
+                } else {
+                    self.handle_request(req);
                 }
             }
             Task::Retry(req) => self.handle_request(req),
@@ -620,7 +715,7 @@ fn collect_diagnostics(
     )
 }
 
-fn request_path(req: &lsp_server::Request) -> Option<std::path::PathBuf> {
+pub(crate) fn request_path(req: &lsp_server::Request) -> Option<std::path::PathBuf> {
     let uri = req
         .params
         .pointer("/textDocument/uri")?

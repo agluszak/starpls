@@ -27,6 +27,7 @@ rust_binary(
         "@crates//parking_lot",
         "@crates//rayon",
         "@crates//rustc-hash",
+        "@crates//rustc_lexer",
         "@crates//serde",
         "@crates//serde_json",
         "@crates//url",

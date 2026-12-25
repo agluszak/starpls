@@ -49,13 +49,17 @@ Follow rust-analyzer's [search](https://github.com/rust-lang/rust-analyzer/blob/
 ### 5. Type system
 
 - [x] Infer providers and fields, symbolic macro attributes, select branches, depset elements, dictionary keys and cross-module returns.
-- [x] Improve narrowing through type checks, truthiness, boolean expressions, fail and loops. Infer aspect, transition and toolchain contexts.
+- [x] Improve narrowing through type checks, truthiness, boolean expressions and fail. Infer aspect, transition and toolchain contexts.
+- [ ] Infer types across loop back edges. A first version overflowed the stack on common loops. With that repaired, it reported `Never` in working rules_rust code, so Starpls keeps upstream's behavior. Before trying again, compare diagnostics over the `.bzl` files of rules_rust, rules_python and rules_go.
 - [x] Use docstrings for signatures and compare explicit API type annotations and literal defaults against Bazel 9.4.0 sources.
 
 ### 6. Editor integration
 
 - [x] Provide inferred type and positional parameter hints, semantic tokens, and document links for labels, loads, modules and rc imports. Check navigation and highlighting in Zed.
 - [x] Improve outline grouping and symbol presentation in the extension.
+- [x] Connect Rust files with their targets, imports with providing labels and `crate.spec`, and generated files with their generator. Keep Rust hovers independent of Bazel's state, since Zed waits for every server before showing one.
+- [ ] Reach generated modules outside the crate root's directory from Rust. Go to Definition finds nothing for the generated modules of `starpls_bazel`, declared as `#[path = "../blaze_query.rs"]`. The likely cause is that rules_rust 0.76.2 reports only `src` in `include_dirs`. Try generating these files under `src`.
+- [ ] Start Rust discovery on every launch. In 3 of 16 launches on this checkout, Zed opened the file before sending `discoverConfig`, and rust-analyzer waited until the file was reopened.
 
 Build/run tasks, build-event diagnostics and snippets are outside this roadmap.
 
@@ -63,6 +67,10 @@ Build/run tasks, build-event diagnostics and snippets are outside this roadmap.
 
 - Run `tools/test-ide` after `bazelisk test -c opt //...`. Set `BUILDIFIER` to an executable path to include formatting. The fixture checks hints, tokens, links, literal extraction, file moves and migration edits with positional and literal unpacked arguments. It applies the target move and builds the caller in the modified workspace.
 - The same test checks named rc configurations across an import, cycle diagnostics, unrelated rc files, yanked versions, upgrade selection, includes and inferred types. `tools/test-workspace` also checks extension and generated repository completion, overrides and repository mapping changes.
+- Run `tools/test-navigation` for labels, Rust imports and generated files. It uses stub Rust rules and holds the repository mapping to check that Rust hovers don't wait for Bazel. It also checks loads inside other repositories.
+- Don't pass `--lockfile_mode=off` to `bazel mod graph`. It re-evaluates module extensions, which took 25 seconds instead of 0.1 with crate_universe and held Bazel's lock.
+- Run `tools/test-busy` to start Starpls while a real build holds Bazel's lock, with and without data from an earlier session.
+- Ask version-only questions, such as `help flags-as-proto`, through the private output base. With `--ignore_all_rc_files`, the workspace's own server restarts if an rc file sets startup options.
 - In this checkout, an HTTPS metadata check with the public Bazel Central Registry returned 56 versions for rules_rust. The hover reported 0.76.2 as requested and resolved, with its dependency list. A separate cache test removes a file registry before reading the metadata again.
 - `tools/check-builtins /path/to/bazel-9.4.0` checks the pinned source annotations. The audit corrected `repository_rule.local`, `module.compatibility_level` and nullable `bazel_dep.repo_name`.
 - A separate Zed 1.33.0 profile showed highlighted Starlark and followed a load to its definition. The extension repository contains the Linux editor regression test.
@@ -77,7 +85,7 @@ Run `tools/test-workspace` and `tools/test-index` after `bazelisk build -c opt /
 - Paired save and watcher notifications for two BUILD files result in one combined query. A failing package retains generated results. A newer save supersedes a blocked query. A successful query cannot restore a literal replaced by an unsaved edit. Creating and deleting a package adds and removes its generated symbols.
 - Search resolves generated names to macro calls, distinguishes Starlark declaration kinds and includes edited rc configurations. Completion and hover checks cover imported rule docs, effective visibility, macro provenance, external packages, select conditions and attribute ranking.
 - The index selects possible references by normalized label and package. Starpls rechecks current text against the loaded bindings and Bazel rule schema. Tests cover bare and relative labels, an apparent repository prefix, non-label strings, ambiguous macros, aliases and unrelated unreadable files.
-- A blocked flag catalog leaves workspace search responsive. Five cancelled LSP requests receive cancellation responses. One worker loads flag data, one handles repository mappings with a 32-entry queue, and target refreshes coalesce into one active query. Bazel commands have a 60-second timeout.
+- A blocked flag catalog leaves workspace search responsive. Five cancelled LSP requests receive cancellation responses. One worker loads flag data, one handles repository mappings and reads those of all fetched modules in one command, and target refreshes coalesce into one active query. Bazel commands have a 60-second timeout.
 
 ### Measurements
 
