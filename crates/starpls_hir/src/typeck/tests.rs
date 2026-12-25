@@ -2105,7 +2105,75 @@ def f():
             33..40 "1, 2, 3": tuple[Literal[1], Literal[2], Literal[3]]
             50..51 "x": Literal["one"]
             54..59 "\"one\"": Literal["one"]
-            64..65 "x": int | string
+            64..65 "x": string | int
+        "#]],
+    );
+}
+
+#[test]
+fn test_loop_with_unrelated_nodes_on_the_back_edge() {
+    check_infer(
+        r#"
+def f(xs):
+    a = None
+    for x in xs:
+        for y in x:
+            if y:
+                print(y)
+                continue
+            a
+        b = x
+        a
+        a = 1
+    a
+"#,
+        expect![[r#"
+            16..17 "a": None
+            20..24 "None": None
+            33..34 "x": Unknown
+            38..40 "xs": Unknown
+            54..55 "y": Unknown
+            59..60 "x": Unknown
+            77..78 "y": Unknown
+            96..101 "print": def print(*args: Any, str: string = None) -> None
+            102..103 "y": Unknown
+            96..104 "print(y)": None
+            142..143 "a": None
+            152..153 "b": Unknown
+            156..157 "x": Unknown
+            166..167 "a": None
+            176..177 "a": Literal[1]
+            180..181 "1": Literal[1]
+            186..187 "a": int | None
+        "#]],
+    );
+}
+
+#[test]
+fn test_loop_target_in_its_own_iterable() {
+    check_infer(
+        r#"
+def g(x):
+    return x
+
+def f(v):
+    s = 1
+    for (s, d) in g(s):
+        s
+    s
+"#,
+        expect![[r#"
+            22..23 "x": Unknown
+            39..40 "s": Literal[1]
+            43..44 "1": Literal[1]
+            54..55 "s": Unknown
+            57..58 "d": Unknown
+            53..59 "(s, d)": tuple[Unknown, Unknown]
+            63..64 "g": def g(x) -> Unknown
+            65..66 "s": Literal[1]
+            63..67 "g(s)": Unknown
+            77..78 "s": int | Unknown
+            83..84 "s": int | Unknown
         "#]],
     );
 }

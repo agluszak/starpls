@@ -1508,7 +1508,13 @@ impl TyContext<'_> {
         if self.cx.source_assign_done.contains(&key) {
             return;
         }
+        // The source can mention its own targets, as in `for (a, b) in f(a)`.
+        // Leave them unknown while the source is being inferred.
+        if !self.cx.source_assign_active.insert(key) {
+            return;
+        }
         self.infer_source_expr_assign_inner(file, source, expected_ty, execution_scope);
+        self.cx.source_assign_active.remove(&key);
         self.cx.source_assign_done.insert(key);
     }
 
@@ -1876,14 +1882,14 @@ impl TyContext<'_> {
         start_ty: &Ty,
         start_node: FlowNodeId,
     ) -> Option<Ty> {
-        if let Some(res) =
-            self.read_cached_ref_type_at_flow_node(file, execution_scope, name, start_node)
-        {
-            return res;
-        }
-
         let mut curr_node_id = start_node;
         let res = 'outer: loop {
+            if let Some(res) =
+                self.read_cached_ref_type_at_flow_node(file, execution_scope, name, curr_node_id)
+            {
+                break res;
+            }
+
             let curr_node = &cfg.flow_nodes[curr_node_id];
             let curr_node_ty = match &curr_node {
                 FlowNode::Start => start_ty.clone(),
@@ -1942,46 +1948,9 @@ impl TyContext<'_> {
                     }
                     Ty::union(antecedent_tys.into_iter())
                 }
-                FlowNode::Loop { antecedents } => {
-                    // Seed the back edge with the pre-loop type. Include zero iterations.
-                    let initial = self.infer_ref_from_flow_node(
-                        cfg,
-                        file,
-                        execution_scope,
-                        name,
-                        start_ty,
-                        *antecedents.first()?,
-                    )?;
-                    self.cache_ref_type_at_flow_node(
-                        file,
-                        execution_scope,
-                        name,
-                        curr_node_id,
-                        Some(initial.clone()),
-                    );
-                    let mut types = vec![initial];
-                    for node in antecedents.iter().skip(1) {
-                        if let Some(ty) = self.infer_ref_from_flow_node(
-                            cfg,
-                            file,
-                            execution_scope,
-                            name,
-                            start_ty,
-                            *node,
-                        ) {
-                            types.push(ty);
-                        }
-                    }
-                    let merged = Ty::union(types.into_iter());
-                    self.cache_ref_type_at_flow_node(
-                        file,
-                        execution_scope,
-                        name,
-                        curr_node_id,
-                        Some(merged.clone()),
-                    );
-                    merged
-                }
+                // Resolving the back edge needs a fixed point across every name the loop
+                // assigns. Leave the type unknown, as upstream does.
+                FlowNode::Loop { .. } => break 'outer None,
                 FlowNode::Call { expr, antecedent } => {
                     let ty = self.infer_expr(file, *expr);
                     if matches!(ty.kind(), TyKind::Never) {
@@ -2056,15 +2025,13 @@ impl TyContext<'_> {
         flow_node: FlowNodeId,
         res: Option<Ty>,
     ) -> Option<Ty> {
-        self.cx.flow_node_type_cache.insert(
-            CodeFlowCacheKey {
-                file,
-                execution_scope,
-                name: name.clone(),
-                flow_node,
-            },
-            res.clone(),
-        );
+        let key = CodeFlowCacheKey {
+            file,
+            execution_scope,
+            name: name.clone(),
+            flow_node,
+        };
+        self.cx.flow_node_type_cache.insert(key, res.clone());
         res
     }
 
